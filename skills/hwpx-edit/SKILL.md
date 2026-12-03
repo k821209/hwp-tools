@@ -143,10 +143,11 @@ row brings its shading along, so clear it first.
 A label that occurs in several tables needs `occurrence=`: the first match may
 be in another table.
 
-Seen in Hangul's Android viewer (2026-12-04): blank lines with their automatic
-bullets, a header-only table filled, three coloured rows, a Gantt bar and a
-three-row task inserted mid-table. **Not yet opened in desktop Hangul**, which
-is where the "손상되었거나 변조되었을" dialog of rule 1 appears.
+Confirmed in desktop Hangul by a person (2026-12-04): a Hangul-saved form with
+blank lines filled (automatic bullets kept), a header-only table filled, three
+coloured rows added and text appended in the original colour — the edit that
+used to leave a stale line cache — opened; a Gantt bar and a three-row task
+inserted mid-table, merges intact.
 
 ## Pictures
 
