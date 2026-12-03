@@ -60,7 +60,27 @@ _PARA = (
     '<hp:p id="2147483648" paraPrIDRef="{pp}" styleIDRef="{sid}" pageBreak="0" '
     'columnBreak="0" merged="0">{body}</hp:p>'
 )
-_LINESEG_TAIL = re.compile(r"<hp:linesegarray>.*?</hp:linesegarray></hp:p>$", re.S)
+_LINESEG_END = "</hp:linesegarray></hp:p>"
+
+
+def _drop_lineseg(para: str) -> str:
+    """The paragraph without its own line cache — the LAST one in it.
+
+    A paragraph holding a table has one per cell paragraph before its own; a
+    regex from the first to the end took the table's cells along with it.
+    """
+    if not para.endswith(_LINESEG_END):
+        return para
+    return para[:para.rindex("<hp:linesegarray>")] + "</hp:p>"
+
+
+def _own(para: str) -> str:
+    """A paragraph without what is nested in it — memo bodies and tables —
+    so its runs are its own."""
+    para = re.sub(r"<hp:fieldBegin\b.*?</hp:fieldBegin>", "", para, flags=re.S)
+    for a, b in reversed(_top_spans(para, "<hp:tbl ", "</hp:tbl>")):
+        para = para[:a] + para[b:]
+    return para
 
 
 def _top_spans(s: str, open_tok: str, close_tok: str):
@@ -124,6 +144,8 @@ class Hwpx:
         self._clones: dict[tuple[str, str], str] = {}
         self._new_charpr: list[str] = []
         self._marked: set[str] = set()  # charPr ids this session created
+        self._fills: dict = {}          # (borderFill id, colour) → its shaded copy
+        self._dropped = 0               # paragraphs whose line cache an edit removed
 
     # ------------------------------------------------------------------ colour
 
@@ -167,11 +189,16 @@ class Hwpx:
         key = (str(src_id), text_color.upper())
         if key in self._clones:
             return self._clones[key]
-        m = re.search(r'<hh:charPr\b[^>]*?id="%s".*?</hh:charPr>' % re.escape(str(src_id)),
-                      self.header, re.S)
+        # Clones join the header only at save(), so look at the pending ones
+        # too: a row added in colour is the template for the next row.
+        m = re.search(r'<hh:charPr\b[^>]*?\bid="%s".*?</hh:charPr>' % re.escape(str(src_id)),
+                      self.header + "".join(self._new_charpr), re.S)
         if not m:
             raise HwpxError(f"charPr id={src_id} not found")
         blk = m.group(0)
+        if str(src_id) in self._marked and f'textColor="{text_color}"'.upper() in \
+                blk[:blk.index(">")].upper():
+            return str(src_id)          # already our copy in this colour
         open_tag = re.match(r"<hh:charPr\b[^>]*>", blk).group(0)
         new_id = str(self._next_charpr_id())
         nt = re.sub(r'\bid="\d+"', f'id="{new_id}"', open_tag, count=1)
@@ -231,6 +258,17 @@ class Hwpx:
         """(start, end) of the INNERMOST hp:p containing `pos`."""
         return self._span("<hp:p ", "</hp:p>", pos)
 
+    def _touch(self, pos):
+        """Drop the line cache of the innermost paragraph around `pos`. Every
+        edit that changes an existing paragraph calls this: found afterwards by
+        its text or colour, an edit in the original colour was missed, and a
+        stale cache is what makes Hangul refuse the file (rule 1)."""
+        a, b = self._para_span(pos)
+        new = _drop_lineseg(self.section[a:b])
+        if len(new) != b - a:
+            self.section = self.section[:a] + new + self.section[b:]
+            self._dropped += 1
+
     def _find(self, needle, occurrence=0):
         """Position of the `occurrence`-th `needle` in the section's text.
 
@@ -263,7 +301,7 @@ class Hwpx:
         # A memo sits inside a run, with runs of its own in its body: take the
         # memo bodies out first, then each run's text. Text as the reader sees
         # it ("R&D", not "R&amp;D"), which is also what split_run() takes.
-        para = re.sub(r"<hp:fieldBegin\b.*?</hp:fieldBegin>", "", self.section[a:b], flags=re.S)
+        para = _own(self.section[a:b])
         return [(cp, html.unescape(re.sub(r"<[^>]+>", "", "".join(
                     re.findall(r"<hp:t(?:\s[^>]*)?>(.*?)</hp:t>", body or "", re.S)))))
                 for cp, body in re.findall(
@@ -279,14 +317,14 @@ class Hwpx:
         a, b = self._para_span(self._find(needle, occurrence))
         blk = self.section[a:b]
         # The paragraph's own runs only: a memo's body has runs of its own.
-        cps = re.findall(r'<hp:run charPrIDRef="(\d+)">',
-                         re.sub(r"<hp:fieldBegin\b.*?</hp:fieldBegin>", "", blk, flags=re.S))
+        cps = re.findall(r'<hp:run charPrIDRef="(\d+)">', _own(blk))
         if not cps:
             raise HwpxError(f"no run in the paragraph holding {needle!r}")
         cp = self.clone_charpr(cps[-1], color) if color else cps[-1]
         cut = blk.rindex("</hp:run>") + len("</hp:run>")
         run = _RUN.format(cp=cp, t=_esc(text))
         self.section = self.section[:a] + blk[:cut] + run + blk[cut:] + self.section[b:]
+        self._touch(a + 6)
         return self
 
     def insert_paragraph_after(self, needle, text, para_pr, style_id, char_pr,
@@ -315,51 +353,187 @@ class Hwpx:
         if self.section.count(old) != 1:
             raise HwpxError(f"run is not unique ({self.section.count(old)} matches)")
         cp = self.clone_charpr(char_pr, color) if color else str(char_pr)
+        at = self.section.index(old)
         self.section = self.section.replace(
             old,
             _RUN.format(cp=char_pr, t=_esc(before))
             + _RUN.format(cp=cp, t=_esc(middle))
             + _RUN.format(cp=char_pr, t=_esc(after)),
         )
+        self._touch(at)
+        return self
+
+    @staticmethod
+    def _geom(cell):
+        """(rowAddr, colAddr, rowSpan, colSpan, height) of a cell. Its own
+        address follows its subList, so it is the last in the cell; an earlier
+        one belongs to a table nested inside."""
+        tail = cell[cell.rindex("<hp:cellAddr "):]
+        g = lambda n: int(re.search(r'\b%s="(\d+)"' % n, tail).group(1))
+        return g("rowAddr"), g("colAddr"), g("rowSpan"), g("colSpan"), g("height")
+
+    @staticmethod
+    def _regeom(cell, row, span, height):
+        i = cell.rindex("<hp:cellAddr ")
+        tail = cell[i:]
+        for n, v in (("rowAddr", row), ("rowSpan", span), ("height", height)):
+            tail = re.sub(r'\b%s="\d+"' % n, f'{n}="{v}"', tail, count=1)
+        return cell[:i] + tail
+
+    def _table(self, pos):
+        """(start, end, rows) of the innermost table around `pos`; rows are
+        (start, end) within it. By depth: a cell can hold a table."""
+        a, b = self._span("<hp:tbl ", "</hp:tbl>", pos)
+        return a, b, _top_spans(self.section[a:b], "<hp:tr>", "</hp:tr>")
+
+    def _set_cell(self, cell, text, color=None, overwrite=False, where="cell"):
+        """`cell` with its subList rebuilt as one paragraph per line of `text`
+        (rule 4), in the look of its first paragraph."""
+        lines = text.split("\n") if isinstance(text, str) else [str(x) for x in text]
+        if not lines:
+            raise HwpxError("no text to write")
+        # The cell's own subList opens first and closes last; a nested table's
+        # cells close theirs in between.
+        sl = cell.index(">", cell.index("<hp:subList")) + 1
+        se = cell.rindex("</hp:subList>")
+        inner = cell[sl:se]
+        if not overwrite:
+            had = "".join(re.findall(r"<hp:t>(.*?)</hp:t>", inner, re.S)).strip()
+            if had or "<hp:pic " in inner or "<hp:tbl " in inner:
+                raise HwpxError(f"{where} is not empty ({(had or 'a picture or table')[:30]!r}); "
+                                "pass overwrite=True to replace it")
+        pr = re.search(r'paraPrIDRef="(\d+)" styleIDRef="(\d+)"', inner)
+        cp0 = re.search(r'<hp:run charPrIDRef="(\d+)"', inner)   # an empty run is self-closing
+        if not (pr and cp0):
+            raise HwpxError(f"{where} has no paragraph to copy its look from")
+        cp = cp0.group(1)
+        if color and any(lines):
+            cp = self.clone_charpr(cp, color)
+        body = "".join(
+            _PARA.format(pp=pr.group(1), sid=pr.group(2), body=_RUN.format(cp=cp, t=_esc(ln)))
+                 .replace('id="2147483648"', f'id="{n}"')
+            for n, ln in enumerate(lines))
+        return cell[:sl] + body + cell[se:]
+
+    @staticmethod
+    def _by_col(values, cols, what):
+        """{colAddr: text} from a list (one per cell) or a dict; unknown columns raise."""
+        if not isinstance(values, dict):
+            values = list(values)
+            if len(values) != len(cols):
+                raise HwpxError(f"{what} has {len(cols)} cells, got {len(values)} values "
+                                "— or pass {colAddr: text}")
+            return dict(zip(cols, values))
+        bad = sorted(set(values) - set(cols))
+        if bad:
+            raise HwpxError(f"{what} has no cell at colAddr {bad}; it has {cols}")
+        return values
+
+    def _insert_rows(self, pos, r0, n, values, color):
+        """Copy rows r0…r0+n-1 of the table around `pos` in after themselves."""
+        ta, tb, spans = self._table(pos)
+        t = self.section[ta:tb]
+        rows = [[t[a:b][x:y] for x, y in _top_spans(t[a:b], "<hp:tc ", "</hp:tc>")]
+                for a, b in spans]
+        if r0 < 0 or r0 + n > len(rows):
+            raise HwpxError(f"the table has {len(rows)} rows; cannot copy {n} from row {r0}")
+        end = r0 + n - 1
+        add_h = sum(max([self._geom(c)[4] for c in rows[y] if self._geom(c)[2] == 1] or [0])
+                    for y in range(r0, end + 1))
+        out, copies = [], [[] for _ in range(n)]
+        for y, row in enumerate(rows):
+            new = []
+            for c in row:
+                r, col, rs, _, h = self._geom(c)
+                last = r + rs - 1
+                if r > end:
+                    c = self._regeom(c, r + n, rs, h)
+                elif r >= r0 and last <= end:
+                    copies[r - r0].append((col, self._regeom(c, r + n, rs, h)))
+                elif last >= end and r <= r0:          # a wider merge: it grows over the copy
+                    c = self._regeom(c, r, rs + n, h + add_h)
+                elif last >= r0:
+                    raise HwpxError(f"the merged cell at row {r}, column {col} crosses rows "
+                                    f"{r0}–{end}; choose `rows` so that no merge is cut")
+                new.append(c)
+            out.append("<hp:tr>" + "".join(new) + "</hp:tr>")
+        vals = self._by_col(values, [c for c, _ in copies[0]], f"row {r0}")
+        fresh = []
+        for k, row in enumerate(copies):
+            if not row:
+                raise HwpxError(f"row {r0 + k} has no cell of its own to copy")
+            fresh.append("<hp:tr>" + "".join(
+                self._set_cell(c, str(vals.get(col, "") if k == 0 else ""), color, overwrite=True)
+                for col, c in row) + "</hp:tr>")
+        out[end + 1:end + 1] = fresh
+        head = re.sub(r'rowCnt="\d+"', f'rowCnt="{len(rows) + n}"', t[:spans[0][0]], count=1)
+        self.section = (self.section[:ta] + head + "".join(out) + t[spans[-1][1]:]
+                        + self.section[tb:])
         return self
 
     def add_table_row(self, needle_in_table, values, color=None):
         """Append a row to the table holding `needle_in_table`.
 
-        The last row is the template. Each cell's subList is rebuilt as exactly
-        ONE paragraph: a template cell may hold several, and replacing only the
-        first leaves the rest behind, concatenated onto the new value.
+        The last row is the template. Each cell's subList is rebuilt as one
+        paragraph per line: a template cell may hold several, and replacing
+        only the first leaves the rest behind, concatenated onto the new value.
         """
-        i = self._find(needle_in_table)
-        s = self.section
-        ta, tb = s.rfind("<hp:tbl ", 0, i), s.index("</hp:tbl>", i)
-        open_end = s.index(">", ta) + 1
-        rows = re.findall(r"<hp:tr>.*?</hp:tr>", s[ta:tb], re.S)
-        if not rows:
-            raise HwpxError("no row found in the table")
-        cells = re.findall(r"<hp:tc .*?</hp:tc>", rows[-1], re.S)
-        if len(cells) != len(values):
-            raise HwpxError(f"table has {len(cells)} columns, got {len(values)} values")
-        last_addr = max(int(x) for x in re.findall(r'rowAddr="(\d+)"', rows[-1]))
-        out = []
-        for cell, val in zip(cells, values):
-            sl = cell.index(">", cell.index("<hp:subList")) + 1
-            se = cell.index("</hp:subList>")
-            inner = cell[sl:se]
-            pr = re.search(r'paraPrIDRef="(\d+)" styleIDRef="(\d+)"', inner)
-            cp0 = re.search(r'<hp:run charPrIDRef="(\d+)">', inner).group(1)
-            cp = self.clone_charpr(cp0, color) if color else cp0
-            p = _PARA.format(pp=pr.group(1), sid=pr.group(2),
-                             body=_RUN.format(cp=cp, t=_esc(val))).replace(
-                'id="2147483648"', 'id="0"')
-            out.append(cell[:sl] + p + cell[se:])
-        row = ("<hp:tr>" + "".join(out) + "</hp:tr>").replace(
-            f'rowAddr="{last_addr}"', f'rowAddr="{last_addr + 1}"')
-        s = s[:tb] + row + s[tb:]
-        cnt = int(re.search(r'rowCnt="(\d+)"', s[ta:open_end]).group(1))
-        s = s[:ta] + s[ta:open_end].replace(f'rowCnt="{cnt}"', f'rowCnt="{cnt + 1}"', 1) + s[open_end:]
-        self.section = s
+        pos = self._find(needle_in_table)
+        return self._insert_rows(pos, len(self._table(pos)[2]) - 1, 1, values, color)
+
+    def insert_table_row_after(self, needle_in_row, values, rows=None, color=None, occurrence=0):
+        """Insert a copy of a row — with the rows merged to it — right after it.
+
+        The template is the row holding `needle_in_row`, not the table's last.
+        When its label cells span several rows (a Gantt task is a label over a
+        plan row and an actual row), that whole block is copied, so no merge is
+        cut; `rows` sets the block's height where a wider merge starts in the
+        same row. A merge reaching over the block from outside grows to cover
+        the copy. `values` fills the first new row — one per cell, or
+        {colAddr: text}; every other cell is blank. Shading is copied with the
+        cells: clear it with shade_cells(…, color=None).
+        """
+        pos = self._find(needle_in_row, occurrence)
+        ta, _, spans = self._table(pos)
+        r0 = next(y for y, (a, b) in enumerate(spans) if a <= pos - ta < b)
+        if rows is None:
+            row = self.section[ta + spans[r0][0]:ta + spans[r0][1]]
+            rows = max(self._geom(row[x:y])[2] for x, y in _top_spans(row, "<hp:tc ", "</hp:tc>"))
+        return self._insert_rows(pos, r0, rows, values, color)
+
+    def _edit_row(self, pos, index, fn):
+        """Replace row `index` of the table around `pos`: fn(col, cell) → cell."""
+        ta, _, spans = self._table(pos)
+        if not 0 <= index < len(spans):
+            raise HwpxError(f"the table has {len(spans)} rows; no row {index}")
+        a, b = (ta + x for x in spans[index])
+        row = self.section[a:b]
+        for x, y in reversed(_top_spans(row, "<hp:tc ", "</hp:tc>")):
+            row = row[:x] + fn(self._geom(row[x:y])[1], row[x:y]) + row[y:]
+        self.section = self.section[:a] + row + self.section[b:]
         return self
+
+    def _row_cols(self, pos, index):
+        ta, _, spans = self._table(pos)
+        if not 0 <= index < len(spans):
+            raise HwpxError(f"the table has {len(spans)} rows; no row {index}")
+        row = self.section[ta + spans[index][0]:ta + spans[index][1]]
+        return [self._geom(row[x:y])[1] for x, y in _top_spans(row, "<hp:tc ", "</hp:tc>")]
+
+    def fill_table_row(self, needle_in_table, row_index, values, color=None,
+                       overwrite=False, occurrence=0):
+        """Fill row `row_index` (0 is the first) of the table holding the needle.
+
+        For a table whose only text is its header: there is no label beside the
+        blanks for fill_cell() to find. `values` is one per cell, or
+        {colAddr: text}; "\\n" starts a new paragraph. A cell that has text is
+        refused unless `overwrite`, and nothing is written if any is.
+        """
+        pos = self._find(needle_in_table, occurrence)
+        vals = self._by_col(values, self._row_cols(pos, row_index), f"row {row_index}")
+        return self._edit_row(pos, row_index, lambda col, c: self._set_cell(
+            c, vals[col], color, overwrite, f"row {row_index}, column {col}")
+            if vals.get(col) not in (None, "") else c)
 
     def fill_cell(self, label, text, col=1, color=None, occurrence=0,
                   overwrite=False):
@@ -379,43 +553,110 @@ class Hwpx:
         Refuses a cell that already has text unless `overwrite=True` — a form
         is filled once, and silently replacing an answer is worse than failing.
         """
-        lines = [text] if isinstance(text, str) else list(text)
-        if not lines:
-            raise HwpxError("no text to write")
         ra, rb = self._span("<hp:tr>", "</hp:tr>", self._find(label, occurrence))
         row = self.section[ra:rb]
         for ca, cb in _top_spans(row, "<hp:tc ", "</hp:tc>"):
-            # A cell's own cellAddr follows its subList, so it is the LAST one
-            # in the cell; any earlier one belongs to a table nested inside.
-            addrs = re.findall(r'<hp:cellAddr colAddr="(\d+)"', row[ca:cb])
-            if addrs and int(addrs[-1]) == col:
+            if self._geom(row[ca:cb])[1] == col:
                 break
         else:
             raise HwpxError(f"the row holding {label!r} has no cell at colAddr={col}")
-        cell = row[ca:cb]
-        # The cell's own subList opens first and closes last; a nested table's
-        # cells close theirs in between.
-        sl = cell.index(">", cell.index("<hp:subList")) + 1
-        se = cell.rindex("</hp:subList>")
-        inner = cell[sl:se]
-        if not overwrite:
-            had = "".join(re.findall(r"<hp:t>(.*?)</hp:t>", inner, re.S)).strip()
-            if had:
-                raise HwpxError(
-                    f"cell at colAddr={col} is not empty ({had[:30]!r}); "
-                    "pass overwrite=True to replace it")
-        pr = re.search(r'paraPrIDRef="(\d+)" styleIDRef="(\d+)"', inner)
-        cp0 = re.search(r'<hp:run charPrIDRef="(\d+)"', inner)
-        if not (pr and cp0):
-            raise HwpxError("cell has no paragraph to copy its look from")
-        cp = self.clone_charpr(cp0.group(1), color) if color else cp0.group(1)
-        body = "".join(
-            _PARA.format(pp=pr.group(1), sid=pr.group(2),
-                         body=_RUN.format(cp=cp, t=_esc(ln)))
-                 .replace('id="2147483648"', f'id="{n}"')
-            for n, ln in enumerate(lines))
-        row = row[:ca] + cell[:sl] + body + cell[se:] + row[cb:]
-        self.section = self.section[:ra] + row + self.section[rb:]
+        cell = self._set_cell(row[ca:cb], text, color, overwrite, f"cell at colAddr={col}")
+        self.section = self.section[:ra] + row[:ca] + cell + row[cb:] + self.section[rb:]
+        return self
+
+    # ---------------------------------------------------------------- shading
+
+    def _shaded(self, bf_id, color):
+        """Id of a borderFill like `bf_id` with only its fill changed."""
+        key = (bf_id, color and color.upper())
+        if key not in self._fills:
+            m = re.search(r'<hh:borderFill\b[^>]*?\bid="%s".*?</hh:borderFill>' % bf_id,
+                          self.header, re.S)
+            if not m:
+                raise HwpxError(f"borderFill id={bf_id} not found")
+            new = 1 + max(int(i) for i in re.findall(r'<hh:borderFill\b[^>]*?\bid="(\d+)"', self.header))
+            blk = re.sub(r'\bid="\d+"', f'id="{new}"', m.group(0), count=1)
+            blk = re.sub(r"<hc:fillBrush>.*?</hc:fillBrush>", "", blk, flags=re.S)
+            if color:
+                blk = blk.replace("</hh:borderFill>",
+                                  f'<hc:fillBrush><hc:winBrush faceColor="{color}" hatchColor="#999999" '
+                                  'alpha="0"/></hc:fillBrush></hh:borderFill>')
+            self.header = re.sub(r'(<hh:borderFills itemCnt=")(\d+)',
+                                 lambda k: k.group(1) + str(int(k.group(2)) + 1), self.header, count=1)
+            self.header = self.header.replace("</hh:borderFills>", blk + "</hh:borderFills>", 1)
+            self._fills[key] = str(new)
+        return self._fills[key]
+
+    def shade_cells(self, label, cols, color, row_offset=0, occurrence=0):
+        """Shade cells of the row `row_offset` below the one holding `label`.
+
+        A Gantt bar is cell shading, not text. `cols` are colAddr values
+        (`range(12, 18)`), `color` "#RRGGBB" or None to clear. Each cell keeps
+        its own borders: its borderFill is copied with only the fill changed,
+        as clone_charpr() does for a text colour.
+        """
+        pos = self._find(label, occurrence)
+        ta, _, spans = self._table(pos)
+        index = next(y for y, (a, b) in enumerate(spans) if a <= pos - ta < b) + row_offset
+        cols, have = set(cols), self._row_cols(pos, index)
+        if cols - set(have):
+            raise HwpxError(f"row {index} has no cell at colAddr {sorted(cols - set(have))}; it has {have}")
+
+        def paint(col, cell):
+            if col not in cols:
+                return cell
+            return re.sub(r'\bborderFillIDRef="(\d+)"',
+                          lambda m: f'borderFillIDRef="{self._shaded(m.group(1), color)}"', cell, count=1)
+        return self._edit_row(pos, index, paint)
+
+    # -------------------------------------------------------- empty paragraphs
+
+    def empty_after(self, heading, occurrence=0):
+        """The empty paragraphs a form left under `heading`, in order.
+
+        Dicts of start, end, paraPr, charPr and `bullet` (the automatic head
+        their shape gives them: BULLET, NUMBER, OUTLINE or NONE). Stops at the first
+        paragraph with text, a table or a picture — the next section.
+        """
+        s, out = self.section, []
+        _, pos = self._para_span(self._find(heading, occurrence))
+        while s.startswith("<hp:p ", pos):
+            a, b = self._para_span(pos + 6)
+            para, pos = s[a:b], b
+            if _plain(para).strip() or "<hp:tbl " in para or "<hp:pic " in para:
+                break
+            run = re.search(r'<hp:run charPrIDRef="(\d+)"', para)
+            if not run or "<hp:ctrl>" in para or "<hp:secPr" in para:
+                continue
+            pp = re.search(r'paraPrIDRef="(\d+)"', para).group(1)
+            m = re.search(r'<hh:paraPr\b[^>]*?\bid="%s".*?</hh:paraPr>' % pp, self.header, re.S)
+            head = re.search(r'<hh:heading type="(\w+)"', m.group(0)) if m else None
+            out.append({"start": a, "end": b, "paraPr": pp, "charPr": run.group(1),
+                        "bullet": head.group(1) if head else "NONE"})
+        return out
+
+    def fill_empty_after(self, heading, lines, accept, color=None, occurrence=0):
+        """Write `lines` into the empty paragraphs a form left under `heading`.
+
+        Writing into them keeps the automatic bullet, the indent and the number
+        of lines the form's author chose. `accept` lists the paraPr ids to fill
+        — see empty_after() — because spacer paragraphs sit among the body ones
+        and would take the first line. Raises, writing nothing, if there are
+        fewer such paragraphs than lines.
+        """
+        lines, accept = list(lines), {str(x) for x in accept}
+        found = self.empty_after(heading, occurrence)
+        slots = [x for x in found if x["paraPr"] in accept]
+        if len(slots) < len(lines):
+            raise HwpxError(f"{len(lines)} lines for {len(slots)} empty paragraphs under {heading!r} "
+                            f"with paraPr in {sorted(accept)}; there are "
+                            f"{[(x['paraPr'], x['bullet']) for x in found]}")
+        for x, text in reversed(list(zip(slots, lines))):
+            para = self.section[x["start"]:x["end"]]
+            cp = self.clone_charpr(x["charPr"], color) if color else x["charPr"]
+            new = para[:para.index(">") + 1] + _RUN.format(cp=cp, t=_esc(text)) + "</hp:p>"
+            self._dropped += para.endswith(_LINESEG_END)
+            self.section = self.section[:x["start"]] + new + self.section[x["end"]:]
         return self
 
     # --------------------------------------------------------------- pictures
@@ -567,6 +808,7 @@ class Hwpx:
         self.section = (self.section[:m.start()]
                         + pre + memo + f"<hp:t>{xa}</hp:t>" + end + post
                         + self.section[m.end():])
+        self._touch(m.start())
         return self
 
     def memos(self):
@@ -633,6 +875,10 @@ class Hwpx:
 
         Run this LAST — after memos. A memo turns its paragraph into a touched
         one, so stripping before inserting leaves exactly those paragraphs stale.
+
+        Each edit already drops the cache of the paragraph it changes; this
+        sweeps up anything marked in colour, memo paragraphs, and paragraphs
+        holding `extra_needles`. Returns how many were dropped this session.
         """
         targets = [m.start() for cid in self._marked
                    for m in re.finditer(f'charPrIDRef="{cid}"', self.section)]
@@ -640,14 +886,9 @@ class Hwpx:
         for needle in extra_needles:
             targets += [m.start() for m in re.finditer(re.escape(_esc(needle)), self.section)]
         spans = sorted({self._para_span(p) for p in targets})
-        n = 0
         for a, b in reversed(spans):
-            blk = self.section[a:b]
-            fixed = _LINESEG_TAIL.sub("</hp:p>", blk)
-            if fixed != blk:
-                self.section = self.section[:a] + fixed + self.section[b:]
-                n += 1
-        return n
+            self._touch(a + 6)
+        return self._dropped
 
     def save(self, out_path):
         """Rewrite the archive, replacing only the parts that changed.
@@ -736,7 +977,7 @@ class Hwpx:
         stale = 0
         for m in re.finditer('type="MEMO"', section):
             a, b = probe._para_span(m.start())
-            if _LINESEG_TAIL.search(section[a:b]):
+            if section[a:b].endswith(_LINESEG_END):
                 stale += 1
         r["stale_linesegarray"] = stale
         r["duplicate_zip_entries"] = len(names) - len(set(names))
@@ -754,6 +995,21 @@ class Hwpx:
             "pic_outside_run": len(re.findall(r"<hp:pic\b", section))
                                - len(re.findall(r"<hp:run[^>]*><hp:pic\b", section)),
         }
+        # A reference to an id the header lacks, or a merge that leaves a hole,
+        # passes every check above.
+        r["unresolved_refs"] = {}
+        for kind in ("borderFill", "charPr", "paraPr"):
+            have = set(re.findall(r'<hh:%s\b[^>]*?\bid="(\d+)"' % kind, header))
+            miss = set(re.findall(r'\b%sIDRef="(\d+)"' % kind, section)) - have
+            if miss:
+                r["unresolved_refs"][kind] = sorted(miss, key=int)
+        n = re.search(r'<hh:borderFills itemCnt="(\d+)"', header)
+        r["borderfill_count_match"] = None if not n else (
+            int(n.group(1)) == len(re.findall(r"<hh:borderFill ", header)))
+        try:
+            r["table_grid"] = _builder().HwpxBuilder._grid_report(section)
+        except HwpxError:
+            r["table_grid"] = None      # hwpx-build is not beside this skill: not checked
         r["images"]["ok"] = not (r["images"]["ref_not_in_manifest"]
                                  or r["images"]["manifest_without_file"]
                                  or r["images"]["pic_outside_run"])

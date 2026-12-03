@@ -21,8 +21,8 @@ rules in each skill are those failures, written down.
 
 ### `skills/hwpx-edit/`
 
-Edit a `.hwpx` in place: insert paragraphs, append runs, add table rows, fill
-the empty cells of a form with text or a picture, insert pictures, mark
+Edit a `.hwpx` in place: insert paragraphs, append runs, add or insert table
+rows, shade cells, fill a form's empty cells and lines, insert pictures, mark
 revisions in an unused colour, attach margin memos and read the ones a
 reviewer left (`memos()`).
 

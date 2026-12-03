@@ -27,6 +27,13 @@ text now needs. Adding a memo makes its paragraph a touched one,
 so `strip_linesegarray()` runs **after** `add_memo()`, never before.
 ([Hancom forum](https://forum.developer.hancom.com/t/hwpx-section0-xml/2414))
 
+Each edit now drops the cache of the paragraph it changes, as it changes it.
+Found afterwards — by colour, by memo, by `extra_needles` — an edit in the
+paragraph's original colour was missed, and `append_run()` without `color` left
+exactly the stale cache this rule is about. Only the paragraph's own cache
+goes, the last in it: matching from the first one cut a table out of the
+paragraph holding it. `strip_linesegarray()` stays, last, for the rest.
+
 **2. Find the innermost paragraph, not the outermost.**
 `hp:p` nests — table cells and memo subLists hold their own — so
 `<hp:p .*?</hp:p>` cannot find a boundary, and a depth scan that returns the
@@ -70,6 +77,10 @@ doc.split_run("111", "논문 ", "10", "편임. ", color=mark)   # recolour one v
 doc.add_table_row("기존 셀 텍스트", ["11", "값", ...], color=mark)
 doc.fill_cell("온라인프로그램 대체 가능 여부",       # a form: the cell beside a label
               ["○ 대체 불가함. …", "○ 포스터 세션 …"])  # one paragraph per item
+doc.fill_empty_after("목적", ["첫 줄", "둘째 줄"], accept=(26, 27))   # blank lines under a heading
+doc.fill_table_row("일자", 1, ["1주차", "도착", "안전교육", "본부"])      # a row with no label
+doc.insert_table_row_after("기존 과업", {0: "새 과업", 25: "담당"})      # mid-table, merges kept
+doc.shade_cells("기존 과업", range(13, 19), "#FFA500", row_offset=2)     # a Gantt bar
 doc.insert_image_after("결과 요약", "fig1.png", width_mm=150)   # a picture after a paragraph
 doc.fill_cell_image("첨부 그림", "fig2.png", col=1)             # an empty cell, at its width
 doc.add_memo("3,500천원", "집계표의 합계와 맞지 않습니다.", author="reviewer")
@@ -104,6 +115,38 @@ Confirmed in Hangul 2024 by a person (2026-11-16): a 6 × 3 form
 (「공무국외출장 관련 자료 제출」) with five cells filled, two to four `○`
 items each — opens without a dialog, every item on its own line, the form's
 justified 11 pt 맑은 고딕 kept, borders and shading unchanged.
+
+### Blanks with no label beside them
+
+- **Empty lines under a heading.** `empty_after(heading)` lists them with their
+  `paraPr` and automatic bullet; `fill_empty_after(heading, lines, accept)`
+  writes into those whose paraPr is in `accept`, keeping the bullet, the indent
+  and the number of lines the form allows. `accept` is required: spacer
+  paragraphs sit among the body ones and would take the first line.
+- **A table whose only text is its header.** `fill_table_row(needle, index,
+  values)` — one value per cell, or `{colAddr: text}`.
+
+Both refuse what already has text, and write nothing if anything is refused.
+
+### Rows and shading
+
+`add_table_row()` appends after the last row; `insert_table_row_after(needle,
+values)` copies the row holding `needle` in right after it. When that row's
+label spans several rows — a Gantt task over a plan row and an actual row — the
+whole block is copied, so no merge is cut, and a wider merge grows over the
+copy. `rows=` sets the block where a wider merge starts in the same row.
+
+`shade_cells(label, cols, color, row_offset=…)` changes only the fill: each
+cell's borderFill is copied and its borders kept. `color=None` clears; a copied
+row brings its shading along, so clear it first.
+
+A label that occurs in several tables needs `occurrence=`: the first match may
+be in another table.
+
+Seen in Hangul's Android viewer (2026-12-04): blank lines with their automatic
+bullets, a header-only table filled, three coloured rows, a Gantt bar and a
+three-row task inserted mid-table. **Not yet opened in desktop Hangul**, which
+is where the "손상되었거나 변조되었을" dialog of rule 1 appears.
 
 ## Pictures
 
@@ -182,8 +225,11 @@ XML, and `add_memo`, `split_run` and the rest write text back escaped.
 
 `Hwpx.verify()` checks: zip integrity, both XML parse, `charProperties itemCnt`
 against the real count, duplicate charPr ids, duplicate zip entries, memo
-field/end pairing, stale `linesegarray` on memo paragraphs, and that every
-picture has its file, its manifest item and a run around it. Diff the
+field/end pairing, stale `linesegarray` on memo paragraphs, that every
+picture has its file, its manifest item and a run around it, that every
+borderFill, charPr and paraPr the body refers to is in the header
+(`unresolved_refs`), and that every table's merges cover its grid
+(`table_grid`; None when hwpx-build is not beside this skill). Diff the
 extracted text against a baseline too — `scripts/hwpx_text.py` renders body and
 tables, so `diff` shows exactly which lines moved.
 
