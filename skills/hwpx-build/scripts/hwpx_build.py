@@ -283,6 +283,68 @@ def pic_xml(inst: int, item: str, w: int, h: int, name: str) -> str:
     ).format(i=inst, w=w, h=h, cx=w // 2, cy=h // 2, item=item, name=_esc(name))
 
 
+def _margins(i, l, r, p, n, ls):
+    """(hp:case, hp:default) margin blocks of a paraPr.
+
+    Hangul writes every margin twice in hh:paraPr, and the two are not equal:
+    in hp:default each is twice what it is in hp:case (6,710 of the nonzero
+    values in the Hangul-made files on this machine, 228 more within one unit
+    of it, none equal). Desktop Hangul reads hp:case — its required namespace
+    is Hangul's own — and a reader that does not know that namespace falls back
+    to hp:default, which must then hold the doubled values.
+    """
+    def block(k):
+        return ("<hh:margin>"
+                f'<hc:intent value="{i * k}" unit="HWPUNIT"/>'
+                f'<hc:left value="{l * k}" unit="HWPUNIT"/>'
+                f'<hc:right value="{r * k}" unit="HWPUNIT"/>'
+                f'<hc:prev value="{p * k}" unit="HWPUNIT"/>'
+                f'<hc:next value="{n * k}" unit="HWPUNIT"/>'
+                "</hh:margin>"
+                f'<hh:lineSpacing type="PERCENT" value="{ls}" unit="HWPUNIT"/>')
+    return block(1), block(2)
+
+
+#: Header lists and the element in each. Hangul finds an entry by its POSITION
+#: in the list, not by its id attribute (measured: a paraPr appended with id 60
+#: at position 51 was not applied), so an id must be its list's first id plus
+#: its position. In every Hangul-made file here they are.
+_LISTS = (("charPr", "charProperties"), ("paraPr", "paraProperties"),
+          ("borderFill", "borderFills"), ("tabPr", "tabProperties"),
+          ("style", "styles"), ("numbering", "numberings"), ("bullet", "bullets"))
+
+
+def _id_order(header):
+    """{kind: (position, id)} of the first entry whose id is not its list's
+    first id plus its position — the entries Hangul will read as another."""
+    bad = {}
+    for kind, plural in _LISTS:
+        m = re.search(r"<hh:%s\b[^>]*>(.*?)</hh:%s>" % (plural, plural), header, re.S)
+        ids = [int(x) for x in re.findall(r'<hh:%s\b[^>]*?\bid="(\d+)"' % kind, m.group(1))] if m else []
+        for k, i in enumerate(ids):
+            if i != ids[0] + k:
+                bad[kind] = (k, i)
+                break
+    return bad
+
+
+def _branch_mismatch(header):
+    """paraPr ids whose hp:default margins are not twice their hp:case ones
+    (within one unit), among those with any nonzero margin."""
+    bad = []
+    for blk in re.findall(r"<hh:paraPr\b.*?</hh:paraPr>", header, re.S):
+        cs = re.search(r"<hp:case\b.*?</hp:case>", blk, re.S)
+        df = re.search(r"<hp:default>.*?</hp:default>", blk, re.S)
+        if not (cs and df):
+            continue
+        get = lambda part: {k: int(v) for k, v in re.findall(
+            r'<hc:(intent|left|right|prev|next) value="(-?\d+)"', part)}
+        a, b = get(cs.group(0)), get(df.group(0))
+        if any(abs(b.get(k, 0) - 2 * v) > 1 for k, v in a.items() if v or b.get(k, 0)):
+            bad.append(re.search(r'\bid="(\d+)"', blk).group(1))
+    return bad
+
+
 def _png_size(path: Path):
     """(width, height) in pixels, from the PNG IHDR. No Pillow needed."""
     with open(path, "rb") as f:
@@ -395,10 +457,18 @@ class HwpxBuilder:
         return dict(self._fonts)
 
     def _next_id(self, kind: str) -> str:
+        """The id an entry appended to `kind`'s list must carry: the list's
+        first id plus the new entry's position (Hangul reads by position)."""
         ids = [int(i) for i in re.findall(r'<hh:%s\b[^>]*?id="(\d+)"' % kind, self.header)]
         ids += [int(re.match(r'<hh:%s\b[^>]*?id="(\d+)"' % kind, b).group(1))
                 for b in self._new[kind]]
-        return str(max(ids + [0]) + 1)
+        if not ids:
+            return "0"
+        if ids != list(range(ids[0], ids[0] + len(ids))):
+            raise HwpxBuildError(f"the template's {kind} ids do not follow their order; Hangul "
+                                 "looks entries up by position, so a new one cannot be added "
+                                 "safely — use a template saved by Hangul")
+        return str(ids[0] + len(ids))
 
     def _clone(self, kind: str, src_id: str, mutate) -> str:
         """Clone one header entry, run `mutate(open_tag, inner)`, return new id."""
@@ -508,16 +578,8 @@ class HwpxBuilder:
         if key in self._cache:
             return self._cache[key]
 
-        margin = (
-            "<hh:margin>"
-            '<hc:intent value="{i}" unit="HWPUNIT"/>'
-            '<hc:left value="{l}" unit="HWPUNIT"/>'
-            '<hc:right value="{r}" unit="HWPUNIT"/>'
-            '<hc:prev value="{p}" unit="HWPUNIT"/>'
-            '<hc:next value="{n}" unit="HWPUNIT"/>'
-            "</hh:margin>"
-            '<hh:lineSpacing type="PERCENT" value="{ls}" unit="HWPUNIT"/>'
-        ).format(i=int(round(first_mm * MM)),
+        margin = _margins(
+            i=int(round(first_mm * MM)),
                  # Hangul reads a negative intent as "first line at the left
                  # margin, the others |intent| further in" (measured: 내어쓰기),
                  # not as Word's "first line pulled out". Callers here mean
@@ -549,8 +611,10 @@ class HwpxBuilder:
                            inner, count=1)
             # Margins appear twice — inside hp:case AND hp:default. Setting only
             # one leaves Hangul reading the other and the indent silently lost.
+            branch = iter(margin)          # hp:case first, then hp:default
             inner = re.sub(r"<hh:margin>.*?</hh:margin>"
-                           r'<hh:lineSpacing\b[^>]*/>', margin, inner, flags=re.S)
+                           r'<hh:lineSpacing\b[^>]*/>', lambda m: next(branch, margin[1]),
+                           inner, flags=re.S)
             inner = re.sub(r"<hh:border\b[^>]*/>", border, inner, count=1)
             inner = re.sub(r'(<hh:breakSetting\b[^>]*\bkeepWithNext=")[01]',
                            r"\g<1>" + ("1" if keep_with_next else "0"), inner)
@@ -1812,6 +1876,12 @@ class HwpxBuilder:
         pn = re.search(r'<hp:pageNum\b[^>]*pos="(\w+)"', section)
         r["page_numbering"] = pn.group(1) if pn else "none"
         r["table_grid"] = HwpxBuilder._grid_report(section)
+        # hp:default should hold twice hp:case; a reader other than desktop
+        # Hangul takes hp:default, and equal values show it half the indent.
+        r["parapr_branch_mismatch"] = _branch_mismatch(header)
+        # Hangul reads header entries by position; an id that is not its
+        # position points every reference to it at another entry.
+        r["header_id_order"] = _id_order(header)
         # Markup that reached the page as characters. Text the author escaped
         # on purpose ("\<u>") counts too; it is a pointer, not a verdict.
         body = "".join(re.findall(r"<hp:t>([^<]*)</hp:t>", section))

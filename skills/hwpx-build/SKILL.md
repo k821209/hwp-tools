@@ -100,6 +100,24 @@ full `<hh:margin>` and `<hh:lineSpacing>`. Set only the first and Hangul reads
 the other: the indent, the hanging indent for a reference list, the line spacing
 all silently revert. `parapr()` replaces every occurrence, not the first.
 
+The two are not equal copies: in `hp:default` every margin is **twice** its
+`hp:case` value — 6,710 of the nonzero values in the Hangul-made files on this
+machine, 228 more within one unit, none equal. Desktop Hangul and the Android
+viewer both read `hp:case` (a probe whose two branches differed looked the
+same in the viewer), so the doubling changed nothing visible; `parapr()` writes
+it anyway, since `hp:default` is what a reader that does not know Hangul's
+namespace takes. `verify()` reports `parapr_branch_mismatch`.
+
+**Hangul finds a header entry by its position, not its id.** A paraPr written
+with id 60 at position 51 — the same shape as one that worked — was not applied
+at all: the paragraph lost its hanging indent (Android viewer, 2026-12-11). In
+every Hangul-made file here each list's ids run from its first id (0, or 1 for
+border fills, numberings and bullets) one by one in order. So a new entry gets
+its list's first id plus its position, an entry inserted mid-list shifts every
+reference after it, and a template whose ids do not follow their order raises
+rather than take an entry it would misread. `verify()` reports
+`header_id_order`.
+
 **A hanging indent is encoded the other way round from Word.** Hangul reads a
 negative `hc:intent` as "first line at the left margin, the others |intent|
 further in" (내어쓰기); most Hangul-made hanging paragraphs have `left=0` and a

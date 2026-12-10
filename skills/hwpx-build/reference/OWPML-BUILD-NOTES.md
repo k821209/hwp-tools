@@ -204,6 +204,24 @@ images over leaves files nothing references, and carrying its `Preview/` leaves
 a thumbnail and preview text describing a document that no longer exists —
 which is what a file manager and Hangul's own open dialog show.
 
+## Header entries are found by position
+
+A paragraph whose paraPr carried id 60 but sat at position 51 of
+`hh:paraProperties` lost its formatting, while the identical shape at the
+position its id named worked. Every list in a Hangul-made header numbers its
+entries from a fixed first id (0; 1 for borderFill, numbering, bullet) without
+gaps, so the id and the position agree there and the difference never shows —
+until something inserts an entry mid-list or appends one with the next free
+number in a file whose ids have gaps. Five files on this machine have such
+gaps; none was saved by Hangul.
+
+## `hp:default` holds twice `hp:case`
+
+In `hh:paraPr`'s `hp:switch`, the `hp:case` (required namespace
+`…/2016/HwpUnitChar`) and the `hp:default` both carry a full `hh:margin`; in
+Hangul's files the default's values are twice the case's. Desktop Hangul and
+its Android viewer read the case.
+
 ## `hc:intent` negative is 내어쓰기, not a pulled-out first line
 
 Measured on a cell whose lines were written `left = 5.6 mm, intent = -5.6 mm`

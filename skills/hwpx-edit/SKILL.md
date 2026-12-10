@@ -128,6 +128,19 @@ justified 11 pt 맑은 고딕 kept, borders and shading unchanged.
 
 Both refuse what already has text, and write nothing if anything is refused.
 
+### A paragraph shape the form does not have
+
+`clone_parapr(src_id, left_mm=…, first_mm=…, align=…, heading=…)` copies a
+paraPr and changes only what is given — a hanging indent, most often, when the
+form has none to reuse. `left_mm`/`first_mm` follow Word's convention (first
+line at left + first, the rest at left) and are written as Hangul encodes
+them, in `hp:case` and doubled in `hp:default`. Pass the id to
+`insert_paragraph_after()`. The copy goes at the end of the list with its
+position as its id: Hangul finds paraPrs by position, and a shape inserted
+mid-list or given another number is read as a different one — the paragraph
+looks as if its indent was ignored. `verify()["header_id_order"]` names a list
+where that has happened.
+
 ### Rows and shading
 
 `add_table_row()` appends after the last row; `insert_table_row_after(needle,
@@ -229,8 +242,10 @@ against the real count, duplicate charPr ids, duplicate zip entries, memo
 field/end pairing, stale `linesegarray` on memo paragraphs, that every
 picture has its file, its manifest item and a run around it, that every
 borderFill, charPr and paraPr the body refers to is in the header
-(`unresolved_refs`), and that every table's merges cover its grid
-(`table_grid`; None when hwpx-build is not beside this skill). Diff the
+(`unresolved_refs`), that every table's merges cover its grid (`table_grid`),
+that each header list's ids follow their order (`header_id_order`), and that
+paraPr margins are doubled in `hp:default` (`parapr_branch_mismatch`) — the last
+three None when hwpx-build is not beside this skill. Diff the
 extracted text against a baseline too — `scripts/hwpx_text.py` renders body and
 tables, so `diff` shows exactly which lines moved.
 

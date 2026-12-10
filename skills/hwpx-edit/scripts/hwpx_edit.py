@@ -111,6 +111,21 @@ class HwpxError(RuntimeError):
     pass
 
 
+def _append_id(header_part: str, kind: str, pending=()) -> int:
+    """The id a new `kind` entry must carry: its list's first id plus its
+    position. Hangul looks entries up by position (a paraPr given id 60 at
+    position 51 was not applied), so the next free number is not enough when
+    the ids do not already follow their order — that raises instead."""
+    ids = [int(x) for x in re.findall(r'<hh:%s\b[^>]*?\bid="(\d+)"' % kind, header_part)]
+    ids += [int(p) for p in pending]
+    if not ids:
+        return 0
+    if ids != list(range(ids[0], ids[0] + len(ids))):
+        raise HwpxError(f"this file's {kind} ids do not follow their order; Hangul looks entries "
+                        "up by position, so a new one cannot be added safely")
+    return ids[0] + len(ids)
+
+
 def _plain(xml: str) -> str:
     """The text of an XML fragment as a reader sees it: memo bodies (the
     fieldBegin subtrees) left out, one line per paragraph, entities decoded."""
@@ -143,6 +158,7 @@ class Hwpx:
         self._new_bins: list[tuple[str, Path]] = []   # (item id, png) added this session
         self._clones: dict[tuple[str, str], str] = {}
         self._new_charpr: list[str] = []
+        self._new_parapr: list[str] = []   # paraPr clones, merged at save()
         self._marked: set[str] = set()  # charPr ids this session created
         self._fills: dict = {}          # (borderFill id, colour) → its shaded copy
         self._dropped = 0               # paragraphs whose line cache an edit removed
@@ -211,9 +227,54 @@ class Hwpx:
         self._marked.add(new_id)
         return new_id
 
+    def clone_parapr(self, src_id, left_mm=None, first_mm=None, right_mm=None,
+                     prev_pt=None, next_pt=None, align=None, heading=None) -> str:
+        """Clone a paraPr, changing only what is given. Returns the new id.
+
+        For a paragraph shape the form does not have — a hanging indent, most
+        often. `left_mm`/`first_mm` mean what they mean in hwpx_build: the first
+        line starts at left + first, the lines after it at left (Word's
+        convention), translated to Hangul's, where a negative intent pushes the
+        lines after the first further in. Each margin is written in hp:case and
+        twice over in hp:default, as Hangul writes them. `align` is "LEFT",
+        "JUSTIFY", …; `heading="NONE"` drops an automatic bullet or number
+        (the copy keeps its source's otherwise). Use the id with
+        insert_paragraph_after().
+        """
+        hay = self.header + "".join(self._new_parapr)
+        m = re.search(r'<hh:paraPr\b[^>]*?\bid="%s".*?</hh:paraPr>' % re.escape(str(src_id)), hay, re.S)
+        if not m:
+            raise HwpxError(f"paraPr id={src_id} not found")
+        blk = m.group(0)
+        cs = re.search(r"<hp:case\b.*?</hp:case>", blk, re.S) or re.search(r"<hh:margin>.*?</hh:margin>", blk, re.S)
+        cur = {k: int(v) for k, v in re.findall(r'<hc:(intent|left|right|prev|next) value="(-?\d+)"', cs.group(0))}
+        if left_mm is not None or first_mm is not None:
+            first = first_mm if first_mm is not None else cur["intent"] / MM
+            left = left_mm if left_mm is not None else cur["left"] / MM - min(cur["intent"] / MM, 0)
+            cur["intent"], cur["left"] = round(first * MM), round((left + min(first, 0)) * MM)
+        if right_mm is not None:
+            cur["right"] = round(right_mm * MM)
+        if prev_pt is not None:
+            cur["prev"] = round(prev_pt * 100)
+        if next_pt is not None:
+            cur["next"] = round(next_pt * 100)
+        branch = iter((1, 2))                  # hp:case, then hp:default
+
+        def margins(mm):
+            k = next(branch, 2)
+            return re.sub(r'<hc:(intent|left|right|prev|next) value="-?\d+"',
+                          lambda t: f'<hc:{t.group(1)} value="{cur[t.group(1)] * k}"', mm.group(0))
+        blk = re.sub(r"<hh:margin>.*?</hh:margin>", margins, blk, flags=re.S)
+        if align:
+            blk = re.sub(r'(<hh:align\b[^>]*\bhorizontal=")\w+', r"\g<1>" + align, blk, count=1)
+        if heading == "NONE":
+            blk = re.sub(r'<hh:heading type="\w+" idRef="\d+"', '<hh:heading type="NONE" idRef="0"', blk, count=1)
+        new = _append_id(hay, "paraPr")
+        self._new_parapr.append(re.sub(r'\bid="\d+"', f'id="{new}"', blk, count=1))
+        return str(new)
+
     def _next_charpr_id(self) -> int:
-        ids = [int(i) for i in re.findall(r'<hh:charPr\b[^>]*?id="(\d+)"', self.header)]
-        return max(ids + [int(i) for i in self._marked] + [0]) + 1
+        return _append_id(self.header + "".join(self._new_charpr), "charPr")
 
     # ----------------------------------------------------------------- locate
 
@@ -574,7 +635,7 @@ class Hwpx:
                           self.header, re.S)
             if not m:
                 raise HwpxError(f"borderFill id={bf_id} not found")
-            new = 1 + max(int(i) for i in re.findall(r'<hh:borderFill\b[^>]*?\bid="(\d+)"', self.header))
+            new = _append_id(self.header, "borderFill")
             blk = re.sub(r'\bid="\d+"', f'id="{new}"', m.group(0), count=1)
             blk = re.sub(r"<hc:fillBrush>.*?</hc:fillBrush>", "", blk, flags=re.S)
             if color:
@@ -911,6 +972,13 @@ class Hwpx:
             self.header = self.header.replace(
                 "</hh:charProperties>", "".join(self._new_charpr) + "</hh:charProperties>", 1)
             self._new_charpr = []
+        if self._new_parapr:
+            self.header = re.sub(r'(<hh:paraProperties itemCnt=")(\d+)',
+                                 lambda k: k.group(1) + str(int(k.group(2)) + len(self._new_parapr)),
+                                 self.header, count=1)
+            self.header = self.header.replace(
+                "</hh:paraProperties>", "".join(self._new_parapr) + "</hh:paraProperties>", 1)
+            self._new_parapr = []
         replaced = {SECTION: self.section.encode("utf-8"),
                     HEADER: self.header.encode("utf-8")}
         # Pictures added this session: their files and manifest entries go in
@@ -1007,9 +1075,12 @@ class Hwpx:
         r["borderfill_count_match"] = None if not n else (
             int(n.group(1)) == len(re.findall(r"<hh:borderFill ", header)))
         try:
-            r["table_grid"] = _builder().HwpxBuilder._grid_report(section)
-        except HwpxError:
-            r["table_grid"] = None      # hwpx-build is not beside this skill: not checked
+            hb = _builder()
+            r["table_grid"] = hb.HwpxBuilder._grid_report(section)
+            r["parapr_branch_mismatch"] = hb._branch_mismatch(header)
+            r["header_id_order"] = hb._id_order(header)
+        except HwpxError:               # hwpx-build is not beside this skill: not checked
+            r["table_grid"] = r["parapr_branch_mismatch"] = r["header_id_order"] = None
         r["images"]["ok"] = not (r["images"]["ref_not_in_manifest"]
                                  or r["images"]["manifest_without_file"]
                                  or r["images"]["pic_outside_run"])
