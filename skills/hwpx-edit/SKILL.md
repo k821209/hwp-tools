@@ -83,6 +83,9 @@ doc.insert_table_row_after("기존 과업", {0: "새 과업", 25: "담당"})    
 doc.shade_cells("기존 과업", range(13, 19), "#FFA500", row_offset=2)     # a Gantt bar
 doc.insert_image_after("결과 요약", "fig1.png", width_mm=150)   # a picture after a paragraph
 doc.fill_cell_image("첨부 그림", "fig2.png", col=1)             # an empty cell, at its width
+doc.delete_block("긴 서술형")                    # a form's 【작성방법】 box, table and all
+doc.replace_table("[표Ⅰ-2]", [["단계", "교과목"], ["기초", "…"]])  # any shape; caption kept
+doc.replace_text("(예시)", "")                   # text inside one run
 doc.add_memo("3,500천원", "집계표의 합계와 맞지 않습니다.", author="reviewer")
 
 doc.strip_linesegarray()               # REQUIRED, last
@@ -165,28 +168,60 @@ here and differs only when someone holds it beside the original (issue #28).
 
 ```python
 doc.delete_block("긴 서술형")                    # the 【작성방법】 box, table and all
-doc.replace_table("이수 체계 및 로드맵", rows)    # a "(예시)" table → yours, any shape
-doc.insert_table_after("2. 로드맵", rows)        # a table where the form left a blank
+doc.replace_table("[표Ⅰ-2]", rows)              # a "(예시)" table → yours, any shape
+doc.replace_text("(예시)", "")                   # …and the caption without "(예시)"
+doc.insert_table_after("1.1. 교과목 기본 정보", rows)  # a table where the form left room
 ```
 
 - `delete_block(needle)` removes the **body-level** paragraph holding `needle`,
-  so a box whose text sits inside a cell goes with its table. It finds that
-  paragraph by scanning the section's top-level ones, not by walking outwards:
-  `_span()` wants a position inside its construct, and just before a
-  paragraph's open tag it runs on to the section's FIRST paragraph — the one
-  carrying `hp:secPr`, so the page setup went with it.
-- `replace_table()` is the one `add_table_row()` cannot stand in for: a form's
-  example table usually differs from yours in its **column** count, not just
-  its rows. The caption normally lives in the table's own first row — pass it
-  as `rows[0]`.
-- The table XML is **hwpx-build's**, imported rather than reimplemented, and
-  the builder is handed the document as it stands (a temporary copy) so that
-  the charPr/paraPr/borderFill ids it writes are the ids those blocks take when
-  appended to this header. Pasted with the source's own ids a table points at
-  whatever the target holds under those numbers — other borders, other fonts —
-  and every structural check still passes.
-- `verify()["controls_outside_run"]` is the guard these need: a cut that left
-  an `hp:tbl` or `hp:pic` outside an `hp:run` used to pass everything here.
+  so a box whose text sits inside a cell goes with its table. When that
+  paragraph holds anything else — the page setup (`hp:secPr`), another
+  control, text of its own, a second table — only the table goes and the
+  rest stays. What was removed is listed in `doc.deleted`, so read it: a
+  needle that also occurs on the cover deletes the cover's table.
+- `replace_table(needle, rows)` swaps the **`hp:tbl` only**. The new table
+  keeps the old one's id, placement (글자처럼 취급, alignment, outer margins)
+  and **caption**: a form's "[표Ⅰ-2] … (예시)" is usually a real table caption
+  (`hp:caption`), not a first row — the needle may be in it, and
+  `replace_text()` edits it afterwards. Without `widths_mm` the new table
+  takes the old one's width, which is also what fits a table inside a cell.
+  The shape may differ: that is the one change `add_table_row()` cannot make.
+- `insert_table_after()` puts an anchored table after the block holding the
+  needle, across the document's own text width (its own page size and
+  margins — not A4).
+- The table XML is **hwpx-build's**, imported rather than reimplemented. The
+  builder is handed this header as it stands (clones waiting for `save()`
+  written in first), so the ids it gives its new charPr/paraPr/borderFill are
+  the positions they take here. Pasted with a source's own ids, a table points
+  at whatever the target holds under those numbers — other borders, other
+  fonts — and every structural check still passes.
+- **The look is the form's.** `replace_table()` dresses the new cells in the
+  old table's: the head row in the old head row's font, paragraph shape,
+  borders and shading, body rows in a body row's, the last row in the old
+  bottom rule (`keep_look=False` for the builder's own look).
+  `insert_table_after(..., like="[표Ⅱ-1.1]")` does the same from any table
+  already in the document. Without either the table is in the builder's look —
+  함초롬바탕 against a form drawn in 휴먼명조, a difference only someone
+  holding the two side by side sees. (The Android viewer has no 휴먼명조 and
+  draws the form's tables in a Gothic, so there the difference looked like
+  serif against sans.)
+- **A table of contents comes first.** A heading's text occurs in the 목차
+  before the body, so `"1. 연구 배경 및 …"` with `occurrence=0` lands in the
+  table of contents: pass `occurrence=1`. Check `doc.deleted` after a delete
+  for the same reason.
+- `replace_text(needle, new)` changes text inside the one run that holds it,
+  keeping the run's look; a needle across two runs raises (see `runs_in()`).
+- `verify()` guards these: `controls_outside_run` (a table or picture whose
+  nearest `hp:run`/`hp:p` above it is a paragraph, read from the XML tree) and
+  `placeholders_left` (a builder value such as the gap under a table,
+  `bottom="@@GAP@@"`, that reached the file unfilled — the first version of
+  these tools wrote exactly that, and every other check passed).
+
+Seen in the Android Hancom viewer by a person (2026-12-17), on the AI-X
+report form: two instruction boxes deleted, an inline captioned table and an
+anchored one replaced with tables of another shape in the form's look, a
+table inserted `like=` another, a picture inserted — the file opened and each
+sat where it was put. Not yet opened in desktop Hangul.
 
 Confirmed in desktop Hangul by a person (2026-12-04): a Hangul-saved form with
 blank lines filled (automatic bullets kept), a header-only table filled, three

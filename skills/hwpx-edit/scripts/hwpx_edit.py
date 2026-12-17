@@ -108,6 +108,26 @@ def _top_spans(s: str, open_tok: str, close_tok: str):
     return out
 
 
+def _controls_outside_run(section: str) -> dict:
+    """How many hp:tbl / hp:pic have an hp:p, not an hp:run, as the nearest of
+    the two above them. None when the section does not parse."""
+    try:
+        root = ET.fromstring(section.encode())
+    except ET.ParseError:
+        return None
+    hp = "{http://www.hancom.co.kr/hwpml/2011/paragraph}"
+    parent = {c: p for p in root.iter() for c in p}
+    out = {"tbl": 0, "pic": 0}
+    for kind in out:
+        for el in root.iter(hp + kind):
+            up = parent.get(el)
+            while up is not None and up.tag not in (hp + "run", hp + "p"):
+                up = parent.get(up)
+            if up is None or up.tag == hp + "p":
+                out[kind] += 1
+    return out
+
+
 class HwpxError(RuntimeError):
     pass
 
@@ -389,6 +409,23 @@ class Hwpx:
         self._touch(a + 6)
         return self
 
+    def replace_text(self, needle, new, occurrence=0):
+        """Replace `needle` with `new` inside the one run that holds it.
+
+        The run keeps its look. For a form's own words — "(예시)" in a table
+        caption, "OO학부(과)" on the cover. `new=""` removes the needle. A
+        needle that straddles two runs raises; runs_in() shows the boundary.
+        """
+        xn = _esc(needle)
+        pos = self._find(needle, occurrence)
+        ts = self.section.rfind("<hp:t", 0, pos)
+        te = self.section.find("</hp:t>", pos)
+        if self.section.rfind("</hp:t>", 0, pos) > ts or pos + len(xn) > te:
+            raise HwpxError(f"{needle!r} is not inside one run's text; see runs_in()")
+        self.section = self.section[:pos] + _esc(new) + self.section[pos + len(xn):]
+        self._touch(pos)
+        return self
+
     def insert_paragraph_after(self, needle, text, para_pr, style_id, char_pr,
                                color=None, occurrence=0):
         """Insert a new paragraph after the one holding `needle`.
@@ -591,34 +628,32 @@ class Hwpx:
                 return a, b
         raise HwpxError("position is not inside a body-level paragraph")
 
-    def _page_margins_mm(self) -> dict:
-        """This document's own page margins, for sizing a table to its body.
+    def _flush_pending(self) -> None:
+        """Move the charPr/paraPr clones waiting for save() into the header now.
 
-        A table built against another page width is not caught by any check —
-        it overruns the right margin and shows only when Hangul opens it.
+        A builder's new ids are positional: it counts the clones as already
+        there. Its blocks have to land AFTER them, or each list holds ids out
+        of order — the state in which Hangul applies the wrong entry (#27).
         """
-        m = re.search(r"<hp:pagePr\b[^>]*>.*?</hp:pagePr>", self.section, re.S)
-        if not m:
-            raise HwpxError("this section has no hp:pagePr to read its margins from")
-        g = re.search(r"<hp:margin\b([^>]*)/>", m.group(0))
-        if not g:
-            raise HwpxError("hp:pagePr has no hp:margin")
-        at = dict(re.findall(r'(\w+)="(-?\d+)"', g.group(1)))
-        need = ("left", "right", "top", "bottom", "header", "footer")
-        missing = [k for k in need if k not in at]
-        if missing:
-            raise HwpxError(f"hp:margin is missing {missing}")
-        return {k: int(at[k]) / 283.465 for k in need}      # HWPUNIT → mm
+        if self._new_charpr:
+            self.header = re.sub(r'(<hh:charProperties itemCnt=")(\d+)',
+                                 lambda k: k.group(1) + str(int(k.group(2)) + len(self._new_charpr)),
+                                 self.header, count=1)
+            self.header = self.header.replace(
+                "</hh:charProperties>", "".join(self._new_charpr) + "</hh:charProperties>", 1)
+            self._new_charpr = []
+        if self._new_parapr:
+            self.header = re.sub(r'(<hh:paraProperties itemCnt=")(\d+)',
+                                 lambda k: k.group(1) + str(int(k.group(2)) + len(self._new_parapr)),
+                                 self.header, count=1)
+            self.header = self.header.replace(
+                "</hh:paraProperties>", "".join(self._new_parapr) + "</hh:paraProperties>", 1)
+            self._new_parapr = []
 
     def _merge_header_blocks(self, new: dict) -> None:
-        """Append hwpx-build's new header entries to this document's header.
-
-        Mirrors HwpxBuilder._header_xml: each block goes at the END of its
-        hh:*Properties list and the itemCnt is bumped. The ids the builder put
-        in them are positional, so they are only right if the builder started
-        from THIS header — `_table_para` guarantees that by handing it a copy
-        of the document as it stands.
-        """
+        """Append hwpx-build's new header entries to this document's header,
+        each at the END of its list with the itemCnt bumped — as the builder's
+        own _header_xml does."""
         for kind, plural in (("charPr", "charProperties"),
                              ("paraPr", "paraProperties"),
                              ("borderFill", "borderFills"),
@@ -634,67 +669,234 @@ class Hwpx:
             self.header = self.header.replace(
                 f"</hh:{plural}>", "".join(blocks) + f"</hh:{plural}>", 1)
 
-    def _table_para(self, rows, widths_mm=None, header=True, size=10.0,
-                    face=None, head_fill="#EAEAEA", align="LEFT",
-                    page_break="TABLE"):
-        """A body-level paragraph holding a NEW table, built by hwpx-build.
+    def _new_tbl(self, rows, width=None, widths_mm=None, header=True, size=10.0,
+                 face=None, head_fill="#EAEAEA", align="LEFT", page_break="TABLE"):
+        """(paragraph, tbl) for a NEW table built by hwpx-build, with its header
+        entries already merged into this document.
 
         The table XML is hwpx-build's, not a second implementation of it: that
         one is the one confirmed in desktop Hangul, and two generators of the
-        same thing drift. The builder is given the document AS IT STANDS (a
-        temporary copy, so edits already made are in its header) — its new
-        charPr/paraPr/borderFill ids are then exactly the ids those blocks take
-        when appended here.
+        same thing drift. The builder is handed THIS header (pending clones
+        flushed first), so the ids it gives its new charPr/paraPr/borderFill
+        are exactly the positions they take when appended here. Pasted with a
+        source's own ids, a table points at whatever the target holds under
+        those numbers — other borders, other fonts — and every check passes.
+
+        The page geometry is the document's own: the builder reads it from the
+        secPr of the snapshot it is given. `width` (HWPUNIT) narrows the body
+        to that, so an automatic layout fills the space of the table it
+        replaces — a table inside a cell, or one the form drew narrower.
+
+        Built from a snapshot of three parts written beside, not via save():
+        save() writes pictures added this session into the file it writes and
+        then forgets them, so a snapshot through it lost them from the real one.
         """
         hb_mod = _builder()
+        self._flush_pending()
         with tempfile.TemporaryDirectory() as d:
             base = Path(d) / "base.hwpx"
-            self.save(base)
+            with zipfile.ZipFile(base, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr(SECTION, self.section)
+                z.writestr(HEADER, self.header)
+                z.writestr(HPF, self.hpf or "<opf:package/>")
             hb = hb_mod.HwpxBuilder(str(base))
-            hb.page(margins_mm=self._page_margins_mm())
-            hb.table(rows, widths_mm=widths_mm, header=header, size=size,
-                     face=face, head_fill=head_fill, align=align,
-                     page_break=page_break)
-            para, new, notes = hb._body[-1], hb._new, list(hb.copy_notes)
-        self._merge_header_blocks(new)
+        if width is not None and widths_mm in (None, "auto", "equal"):
+            g = hb._page_geom()
+            hb.secpr = re.sub(r'(<hp:margin\b[^>]*\bright=")\d+',
+                              r"\g<1>%d" % (g["width"] - g["left"] - int(width)),
+                              hb.secpr, count=1)
+        try:
+            hb.table(rows, widths_mm=widths_mm, header=header, size=size, face=face,
+                     head_fill=head_fill, align=align, page_break=page_break)
+        except hb_mod.HwpxBuildError as e:
+            raise HwpxError(str(e))
+        # The space under an anchored table is filled in by the builder when it
+        # writes its own section; this paragraph never goes through that, and
+        # left alone it carried bottom="@@GAP@@" into the file.
+        para = hb._table_gaps(hb._body[-1:])[0]
+        self._merge_header_blocks(hb._new)
+        notes = list(hb.copy_notes) + [f"font {k!r} not in this file; used {v!r}"
+                                       for k, v in hb.font_fallbacks.items()]
         self.table_notes = getattr(self, "table_notes", []) + notes
-        return _drop_lineseg(para)
+        # Hangul gives every table its own instance id; the builder numbers from
+        # a fixed start, so two inserted tables would share one.
+        used = [int(x) for x in re.findall(r'<hp:(?:tbl|pic|rect|line|ellipse|container) id="(\d+)"',
+                                           self.section)]
+        new_id = max(used + [1000000]) + 1
+        para = re.sub(r'(<hp:tbl id=")\d+', r"\g<1>%d" % new_id, para, count=1)
+        a, b = _top_spans(para, "<hp:tbl ", "</hp:tbl>")[0]
+        return _drop_lineseg(para), para[a:b]
 
     def delete_block(self, needle, occurrence=0):
         """Remove the body-level paragraph holding `needle`, table and all.
 
-        For the 【작성방법】/【작성 개요】 boxes and "(예시)" tables a form tells you
-        to delete before submitting. Deleting the paragraph removes its table
-        with it, so no hp:tbl is left outside a run.
+        For the 【작성방법】/【작성 개요】 boxes a form tells you to delete before
+        submitting. A paragraph that holds anything besides that table — the
+        page setup (hp:secPr), another control, text of its own, a second
+        table — keeps all of that and loses only the table, so a box sharing
+        the document's first paragraph cannot take the page setup with it.
+        What was removed is appended to `self.deleted`, as plain text.
         """
-        a, b = self._block_span(self._find(needle, occurrence))
-        self.section = self.section[:a] + self.section[b:]
+        pos = self._find(needle, occurrence)
+        a, b = self._block_span(pos)
+        para = self.section[a:b]
+        tbls = [(a + x, a + y) for x, y in _top_spans(para, "<hp:tbl ", "</hp:tbl>")]
+        hit = [(x, y) for x, y in tbls if x <= pos < y]
+        rest = _own(para)
+        alone = (hit and len(tbls) == 1 and "<hp:secPr" not in rest and "<hp:ctrl>" not in rest
+                 and not "".join(re.findall(r"<hp:t>(.*?)</hp:t>", rest, re.S)).strip())
+        if hit and not alone:
+            x, y = hit[0]
+            # The table sits in a run of its own (rule: a control lives in a
+            # run); cut the table and leave the run, now empty, in its place.
+            gone = self.section[x:y]
+            self.section = self.section[:x] + self.section[y:]
+            self._touch(x)
+        else:
+            if "<hp:secPr" in para:
+                raise HwpxError("that paragraph carries the page setup (hp:secPr); "
+                                "it cannot be deleted")
+            gone = para
+            self.section = self.section[:a] + self.section[b:]
+        self.deleted = getattr(self, "deleted", []) + [_plain(gone).strip()[:80]]
         return self
 
-    def insert_table_after(self, needle, rows, occurrence=0, **kw):
+    @staticmethod
+    def _look_of(tbl):
+        """The look of a table's cells, to dress a new table in: for the head
+        row and for a body row, the borderFill of the first, a middle and the
+        last cell, and the charPr and paraPr most of its text uses; and the
+        borderFills of the last row, which carries the table's bottom rule.
+
+        The body sample is the body row with the most cells — a form's first
+        body row is often one merged group label."""
+        from collections import Counter
+        cap = re.search(r"<hp:caption\b.*?</hp:caption>", tbl, re.S)
+        body = tbl.replace(cap.group(0), "") if cap else tbl
+        inner = body[body.index(">") + 1:body.rindex("</hp:tbl>")]
+        rows = [inner[a:b] for a, b in _top_spans(inner, "<hp:tr>", "</hp:tr>")]
+        if not rows:
+            raise HwpxError("the table to copy the look of has no rows")
+
+        def sample(row):
+            cells = [row[a:b] for a, b in _top_spans(row, "<hp:tc ", "</hp:tc>")]
+            bfs = [re.search(r'borderFillIDRef="(\d+)"', c).group(1) for c in cells]
+            own = "".join(_own(c) for c in cells)
+            cps = Counter(re.findall(r'<hp:run charPrIDRef="(\d+)"', own))
+            pps = Counter(re.findall(r'paraPrIDRef="(\d+)"', own))
+            return {"bf": (bfs[0], bfs[len(bfs) // 2] if len(bfs) > 2 else bfs[-1], bfs[-1]),
+                    "cp": cps.most_common(1)[0][0] if cps else None,
+                    "pp": pps.most_common(1)[0][0] if pps else None,
+                    "n": len(cells)}
+        looks = [sample(r) for r in rows]
+        rest = looks[1:] or looks
+        return {"head": looks[0], "body": max(rest, key=lambda x: x["n"]),
+                "last": looks[-1], "tbl_bf": re.search(r'borderFillIDRef="(\d+)"',
+                                                       tbl[:tbl.index(">")]).group(1)}
+
+    @staticmethod
+    def _wear(tbl, look, header=True):
+        """`tbl` (a table hwpx-build made) in the look `_look_of` read."""
+        def dress(cell, sample, edge_bf, col, ncol):
+            k = 0 if col == 0 else 2 if col == ncol - 1 else 1
+            cell = re.sub(r'borderFillIDRef="\d+"', f'borderFillIDRef="{edge_bf[k]}"', cell, count=1)
+            if sample["pp"]:
+                cell = re.sub(r'paraPrIDRef="\d+"', f'paraPrIDRef="{sample["pp"]}"', cell)
+            if sample["cp"]:
+                cell = re.sub(r'<hp:run charPrIDRef="\d+"', f'<hp:run charPrIDRef="{sample["cp"]}"', cell)
+            return cell
+
+        inner_a = tbl.index(">") + 1
+        spans = _top_spans(tbl, "<hp:tr>", "</hp:tr>")
+        out, last = [], 0
+        for r, (a, b) in enumerate(spans):
+            row = tbl[a:b]
+            cells = _top_spans(row, "<hp:tc ", "</hp:tc>")
+            sample = look["head"] if header and r == 0 else look["body"]
+            edge = (look["last"]["bf"] if r == len(spans) - 1 and len(spans) > 1
+                    and not (header and r == 0) else sample["bf"])
+            new, c0 = [], 0
+            for c, (x, y) in enumerate(cells):
+                new.append(row[c0:x] + dress(row[x:y], sample, edge, c, len(cells)))
+                c0 = y
+            out.append(tbl[last:a] + "".join(new) + row[c0:])
+            last = b
+        tbl = "".join(out) + tbl[last:]
+        return re.sub(r'(<hp:tbl\b[^>]*?\bborderFillIDRef=")\d+', r"\g<1>" + look["tbl_bf"],
+                      tbl, count=1)
+
+    def insert_table_after(self, needle, rows, occurrence=0, like=None, like_occurrence=0, **kw):
         """Put a new table right after the body-level block holding `needle`.
 
         `rows` is a list of lists of strings, as hwpx-build's table() takes it;
         "\\n" inside a cell starts a new paragraph there. Keyword arguments are
-        passed through (widths_mm, header, size, face, head_fill, align).
+        passed through (widths_mm, header, size, face, head_fill, align,
+        page_break). The table spans the document's own text width.
+
+        `like` names a table already in the document (a needle in it, or in
+        its caption) whose look the new one takes — fonts, cell paragraphs,
+        borders and shading, read from its head row and a body row. Without
+        it the look is hwpx-build's (함초롬바탕 or whatever the header's first
+        font is), which beside a form's own tables is a different font.
         """
-        para = self._table_para(rows, **kw)
         _, b = self._block_span(self._find(needle, occurrence))
+        look = None
+        if like is not None:
+            la, lb, _ = self._table(self._find(like, like_occurrence))
+            look = self._look_of(self.section[la:lb])
+        para, tbl = self._new_tbl(rows, **kw)
+        if look:
+            para = para.replace(tbl, self._wear(tbl, look, kw.get("header", True)), 1)
         self.section = self.section[:b] + para + self.section[b:]
         return self
 
-    def replace_table(self, needle_in_table, rows, occurrence=0, **kw):
-        """Swap the table holding `needle_in_table` for a new one.
+    def replace_table(self, needle_in_table, rows, occurrence=0, keep_look=True, **kw):
+        """Swap the table holding `needle_in_table` for a new one, in place.
 
-        The shape may differ — this is the one the row tools cannot do, since
-        `add_table_row` only ever adds a row of the same width. The caption
-        usually lives in the table's own first row, so pass it as `rows[0]`.
+        The shape may differ — the one change the row tools cannot make, since
+        `add_table_row` only ever adds a row of the same width. Only the
+        hp:tbl is swapped: the paragraph around it stays, and the new table
+        keeps the old one's id, placement (글자처럼 취급, alignment, outer
+        margins) and CAPTION. A form's "[표Ⅰ-2] … (예시)" is usually a real
+        table caption (hp:caption), not a first row; the needle may be in it,
+        and its text is edited afterwards like any other (drop the "(예시)").
+        Without `widths_mm` the new table takes the old one's width.
+
+        With `keep_look` (the default) the new cells wear the old table's look:
+        the head row the old head row's font, paragraph shape, borders and
+        shading; body rows a body row's; the last row the old bottom rule.
+        `size`/`face`/`head_fill` then have no effect. `keep_look=False` gives
+        hwpx-build's look instead.
         """
-        para = self._table_para(rows, **kw)
         pos = self._find(needle_in_table, occurrence)
-        self._table(pos)                      # raises if the needle is not in a table
-        a, b = self._block_span(pos)
-        self.section = self.section[:a] + para + self.section[b:]
+        try:
+            ta, tb, _ = self._table(pos)
+        except HwpxError:
+            raise HwpxError(f"{needle_in_table!r} is not inside a table") from None
+        old = self.section[ta:tb]
+        head = old[:old.index("<hp:inMargin")] if "<hp:inMargin" in old else old[:200]
+        width = int(re.search(r'<hp:sz width="(\d+)"', head).group(1))
+        _, tbl = self._new_tbl(rows, width=width, **kw)
+        if keep_look:
+            tbl = self._wear(tbl, self._look_of(old), kw.get("header", True))
+        oid = re.match(r'<hp:tbl id="(\d+)"', old).group(1)
+        tbl = re.sub(r'(<hp:tbl id=")\d+', r"\g<1>" + oid, tbl, count=1)
+        for attr in ("zOrder", "textWrap", "textFlow"):
+            m = re.search(r'\b%s="[^"]*"' % attr, old[:old.index(">")])
+            if m:
+                tbl = re.sub(r'\b%s="[^"]*"' % attr, m.group(0), tbl, count=1)
+        for tag in ("hp:pos", "hp:outMargin"):
+            m = re.search(r"<%s\b[^>]*/>" % tag, head)
+            if m:
+                tbl = re.sub(r"<%s\b[^>]*/>" % tag, m.group(0), tbl, count=1)
+        cap = re.search(r"<hp:caption\b.*?</hp:caption>", head, re.S)
+        if cap:
+            new_w = re.search(r'<hp:sz width="(\d+)"', tbl).group(1)
+            c = re.sub(r'\blastWidth="\d+"', f'lastWidth="{new_w}"', cap.group(0), count=1)
+            i = tbl.index("/>", tbl.index("<hp:outMargin")) + 2
+            tbl = tbl[:i] + c + tbl[i:]
+        self.section = self.section[:ta] + tbl + self.section[tb:]
+        self._touch(ta)
         return self
 
     def _edit_row(self, pos, index, fn):
@@ -1099,21 +1301,7 @@ class Hwpx:
         out = Path(out_path)
         if out.resolve() == self.src.resolve():
             raise HwpxError("refusing to overwrite the source; write to a new path")
-        if self._new_charpr:
-            cnt = int(re.search(r'<hh:charProperties itemCnt="(\d+)">', self.header).group(1))
-            self.header = self.header.replace(
-                f'<hh:charProperties itemCnt="{cnt}">',
-                f'<hh:charProperties itemCnt="{cnt + len(self._new_charpr)}">', 1)
-            self.header = self.header.replace(
-                "</hh:charProperties>", "".join(self._new_charpr) + "</hh:charProperties>", 1)
-            self._new_charpr = []
-        if self._new_parapr:
-            self.header = re.sub(r'(<hh:paraProperties itemCnt=")(\d+)',
-                                 lambda k: k.group(1) + str(int(k.group(2)) + len(self._new_parapr)),
-                                 self.header, count=1)
-            self.header = self.header.replace(
-                "</hh:paraProperties>", "".join(self._new_parapr) + "</hh:paraProperties>", 1)
-            self._new_parapr = []
+        self._flush_pending()
         replaced = {SECTION: self.section.encode("utf-8"),
                     HEADER: self.header.encode("utf-8")}
         # Pictures added this session: their files and manifest entries go in
@@ -1161,12 +1349,15 @@ class Hwpx:
         # A table or a picture has to sit inside an hp:run. delete_block() and
         # replace_table() cut and paste whole paragraphs, and a cut that left a
         # control behind outside a run passed every other check here while
-        # Hangul read the file as damaged (issue #28). Counted by stripping the
-        # runs and seeing whether any control survives.
-        stripped = re.sub(r"<hp:run\b.*?</hp:run>", "", section, flags=re.S)
-        stripped = re.sub(r"<hp:run\b[^>]*/>", "", stripped)
-        r["controls_outside_run"] = {"tbl": stripped.count("<hp:tbl "),
-                                     "pic": stripped.count("<hp:pic ")}
+        # Hangul read the file as damaged (issue #28). Read from the tree: the
+        # nearest hp:run or hp:p above each control must be a run. A regex
+        # over runs cannot do it — a run holding a grouped object or a table
+        # holds runs of its own, and Hangul's own files were flagged.
+        r["controls_outside_run"] = _controls_outside_run(section)
+        # A value hwpx-build fills in only when it writes its own section
+        # (the gap under a table). Copied out of the builder without that step
+        # it reached the file as bottom="@@GAP@@" and passed every check here.
+        r["placeholders_left"] = len(re.findall(r'="@@\w+@@"', section))
         blocks = re.findall(r"<hh:charPr\b.*?</hh:charPr>", header, re.S)
         cnt = int(re.search(r'<hh:charProperties itemCnt="(\d+)">', header).group(1))
         ids = [re.match(r'<hh:charPr\b[^>]*?id="(\d+)"', b).group(1) for b in blocks]
@@ -1204,8 +1395,10 @@ class Hwpx:
             "pictures": len(re.findall(r"<hp:pic\b", section)),
             "ref_not_in_manifest": sorted(refs - set(manifest)),
             "manifest_without_file": sorted(i for i, h in manifest.items() if h not in files),
-            "pic_outside_run": len(re.findall(r"<hp:pic\b", section))
-                               - len(re.findall(r"<hp:run[^>]*><hp:pic\b", section)),
+            # Counted structurally (see controls_outside_run). Counting pictures
+            # that open right after a run's tag flagged Hangul's own forms,
+            # where a run holds text before its picture.
+            "pic_outside_run": (r["controls_outside_run"] or {}).get("pic"),
         }
         # A reference to an id the header lacks, or a merge that leaves a hole,
         # passes every check above.
