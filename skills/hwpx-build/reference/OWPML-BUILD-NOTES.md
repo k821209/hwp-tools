@@ -220,7 +220,9 @@ gaps; none was saved by Hangul.
 In `hh:paraPr`'s `hp:switch`, the `hp:case` (required namespace
 `…/2016/HwpUnitChar`) and the `hp:default` both carry a full `hh:margin`; in
 Hangul's files the default's values are twice the case's. Desktop Hangul and
-its Android viewer read the case.
+its Android viewer read the case. Writing the default at twice the case, as
+`parapr()` now does, left a builder document's hanging bullet and numbered
+items as they were, in the Android viewer and in desktop Hangul (2026-12-17).
 
 ## `hc:intent` negative is 내어쓰기, not a pulled-out first line
 

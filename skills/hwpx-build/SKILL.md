@@ -104,7 +104,9 @@ The two are not equal copies: in `hp:default` every margin is **twice** its
 `hp:case` value — 6,710 of the nonzero values in the Hangul-made files on this
 machine, 228 more within one unit, none equal. Desktop Hangul and the Android
 viewer both read `hp:case` (a probe whose two branches differed looked the
-same in the viewer), so the doubling changed nothing visible; `parapr()` writes
+same in the viewer), so the doubling changed nothing visible — a builder
+document of hanging bullet and numbered items written with it was seen intact
+in desktop Hangul by a person (2026-12-17); `parapr()` writes
 it anyway, since `hp:default` is what a reader that does not know Hangul's
 namespace takes. `verify()` reports `parapr_branch_mismatch`.
 
