@@ -197,8 +197,10 @@ doc.insert_table_after("1.1. 교과목 기본 정보", rows)  # a table where th
   fonts — and every structural check still passes.
 - **The look is the form's.** `replace_table()` dresses the new cells in the
   old table's: the head row in the old head row's font, paragraph shape,
-  borders and shading, body rows in a body row's, the last row in the old
-  bottom rule (`keep_look=False` for the builder's own look).
+  borders and shading, body rows in a body row's (`keep_look=False` for the
+  builder's own look). The last row takes only the old table's **bottom
+  rule**, not its last row's borders: that row is often one boxed "합계"
+  cell, and copied whole it drew side rules the rows above did not have.
   `insert_table_after(..., like="[표Ⅱ-1.1]")` does the same from any table
   already in the document. Without either the table is in the builder's look —
   함초롬바탕 against a form drawn in 휴먼명조, a difference only someone

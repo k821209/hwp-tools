@@ -794,8 +794,37 @@ class Hwpx:
                 "last": looks[-1], "tbl_bf": re.search(r'borderFillIDRef="(\d+)"',
                                                        tbl[:tbl.index(">")]).group(1)}
 
-    @staticmethod
-    def _wear(tbl, look, header=True):
+    def _with_bottom(self, bf_id, like_id):
+        """Id of a borderFill like `bf_id` whose bottom border is `like_id`'s.
+
+        The last row of a form's table is often of another kind — one merged
+        "합계" cell boxed on every side — so its borderFills cannot stand in for
+        a body row's: the new last row came out with outer side rules the rows
+        above did not have. Only its BOTTOM rule is the table's. An existing
+        entry is reused when the header has one."""
+        def blk(i):
+            m = re.search(r'<hh:borderFill\b[^>]*?\bid="%s".*?</hh:borderFill>' % i,
+                          self.header, re.S)
+            if not m:
+                raise HwpxError(f"borderFill id={i} not found")
+            return m.group(0)
+        bottom = re.search(r"<hh:bottomBorder\b[^>]*/>", blk(like_id)).group(0)
+        want = re.sub(r"<hh:bottomBorder\b[^>]*/>", bottom, blk(bf_id), count=1)
+        if want == blk(bf_id):
+            return bf_id
+        bare = lambda b: re.sub(r'\bid="\d+"', "", b, count=1)
+        for m in re.finditer(r'<hh:borderFill\b[^>]*?\bid="(\d+)".*?</hh:borderFill>',
+                             self.header, re.S):
+            if bare(m.group(0)) == bare(want):
+                return m.group(1)
+        new = _append_id(self.header, "borderFill")
+        want = re.sub(r'\bid="\d+"', f'id="{new}"', want, count=1)
+        self.header = re.sub(r'(<hh:borderFills itemCnt=")(\d+)',
+                             lambda k: k.group(1) + str(int(k.group(2)) + 1), self.header, count=1)
+        self.header = self.header.replace("</hh:borderFills>", want + "</hh:borderFills>", 1)
+        return str(new)
+
+    def _wear(self, tbl, look, header=True):
         """`tbl` (a table hwpx-build made) in the look `_look_of` read."""
         def dress(cell, sample, edge_bf, col, ncol):
             k = 0 if col == 0 else 2 if col == ncol - 1 else 1
@@ -813,8 +842,9 @@ class Hwpx:
             row = tbl[a:b]
             cells = _top_spans(row, "<hp:tc ", "</hp:tc>")
             sample = look["head"] if header and r == 0 else look["body"]
-            edge = (look["last"]["bf"] if r == len(spans) - 1 and len(spans) > 1
-                    and not (header and r == 0) else sample["bf"])
+            edge = sample["bf"]
+            if r == len(spans) - 1 and not (header and r == 0):
+                edge = tuple(self._with_bottom(b, look["last"]["bf"][0]) for b in edge)
             new, c0 = [], 0
             for c, (x, y) in enumerate(cells):
                 new.append(row[c0:x] + dress(row[x:y], sample, edge, c, len(cells)))
@@ -864,7 +894,9 @@ class Hwpx:
 
         With `keep_look` (the default) the new cells wear the old table's look:
         the head row the old head row's font, paragraph shape, borders and
-        shading; body rows a body row's; the last row the old bottom rule.
+        shading; body rows a body row's, the last of them with the old table's
+        bottom rule (and nothing else of its last row, which is often a boxed
+        "합계" cell).
         `size`/`face`/`head_fill` then have no effect. `keep_look=False` gives
         hwpx-build's look instead.
         """
