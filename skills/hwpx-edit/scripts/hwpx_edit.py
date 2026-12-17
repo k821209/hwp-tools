@@ -26,6 +26,7 @@ import html
 import re
 import shutil
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -562,6 +563,140 @@ class Hwpx:
             rows = max(self._geom(row[x:y])[2] for x, y in _top_spans(row, "<hp:tc ", "</hp:tc>"))
         return self._insert_rows(pos, r0, rows, values, color)
 
+    # -------------------------------------------------- blocks: delete, insert, replace
+    #
+    # Issue #28. Filling an official form needs three things the row/cell tools
+    # above cannot do: DELETE the 【작성방법】 boxes the form tells you to remove,
+    # INSERT a table where the form left an empty paragraph, and REPLACE a
+    # "(예시)" table with one of a different shape (its column count differs, not
+    # just its rows). Without them the work ends in redrawing the form by hand,
+    # which passes every structural check and differs only when someone holds it
+    # beside the original.
+
+    def _block_span(self, pos):
+        """(start, end) of the OUTERMOST hp:p around `pos` — the body-level block.
+
+        `_para_span` gives the innermost one, and the text of a 【작성방법】 box
+        sits inside a cell, so the innermost paragraph around it is the cell's.
+        Deleting that leaves the table standing with a hole in it.
+
+        Found by scanning the section's top-level paragraphs, not by walking
+        outwards from the innermost one: `_span` expects a position INSIDE its
+        construct, and called just before a paragraph's open tag it runs on
+        past the sibling tables to the section's FIRST paragraph — which is the
+        one carrying hp:secPr, so deleting it took the page setup with it.
+        """
+        for a, b in _top_spans(self.section, "<hp:p ", "</hp:p>"):
+            if a <= pos < b:
+                return a, b
+        raise HwpxError("position is not inside a body-level paragraph")
+
+    def _page_margins_mm(self) -> dict:
+        """This document's own page margins, for sizing a table to its body.
+
+        A table built against another page width is not caught by any check —
+        it overruns the right margin and shows only when Hangul opens it.
+        """
+        m = re.search(r"<hp:pagePr\b[^>]*>.*?</hp:pagePr>", self.section, re.S)
+        if not m:
+            raise HwpxError("this section has no hp:pagePr to read its margins from")
+        g = re.search(r"<hp:margin\b([^>]*)/>", m.group(0))
+        if not g:
+            raise HwpxError("hp:pagePr has no hp:margin")
+        at = dict(re.findall(r'(\w+)="(-?\d+)"', g.group(1)))
+        need = ("left", "right", "top", "bottom", "header", "footer")
+        missing = [k for k in need if k not in at]
+        if missing:
+            raise HwpxError(f"hp:margin is missing {missing}")
+        return {k: int(at[k]) / 283.465 for k in need}      # HWPUNIT → mm
+
+    def _merge_header_blocks(self, new: dict) -> None:
+        """Append hwpx-build's new header entries to this document's header.
+
+        Mirrors HwpxBuilder._header_xml: each block goes at the END of its
+        hh:*Properties list and the itemCnt is bumped. The ids the builder put
+        in them are positional, so they are only right if the builder started
+        from THIS header — `_table_para` guarantees that by handing it a copy
+        of the document as it stands.
+        """
+        for kind, plural in (("charPr", "charProperties"),
+                             ("paraPr", "paraProperties"),
+                             ("borderFill", "borderFills"),
+                             ("tabPr", "tabProperties")):
+            blocks = new.get(kind) or []
+            if not blocks:
+                continue
+            m = re.search(r'<hh:%s itemCnt="(\d+)">' % plural, self.header)
+            if not m:
+                raise HwpxError(f"this header has no hh:{plural}")
+            self.header = self.header.replace(
+                m.group(0), '<hh:%s itemCnt="%d">' % (plural, int(m.group(1)) + len(blocks)), 1)
+            self.header = self.header.replace(
+                f"</hh:{plural}>", "".join(blocks) + f"</hh:{plural}>", 1)
+
+    def _table_para(self, rows, widths_mm=None, header=True, size=10.0,
+                    face=None, head_fill="#EAEAEA", align="LEFT",
+                    page_break="TABLE"):
+        """A body-level paragraph holding a NEW table, built by hwpx-build.
+
+        The table XML is hwpx-build's, not a second implementation of it: that
+        one is the one confirmed in desktop Hangul, and two generators of the
+        same thing drift. The builder is given the document AS IT STANDS (a
+        temporary copy, so edits already made are in its header) — its new
+        charPr/paraPr/borderFill ids are then exactly the ids those blocks take
+        when appended here.
+        """
+        hb_mod = _builder()
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "base.hwpx"
+            self.save(base)
+            hb = hb_mod.HwpxBuilder(str(base))
+            hb.page(margins_mm=self._page_margins_mm())
+            hb.table(rows, widths_mm=widths_mm, header=header, size=size,
+                     face=face, head_fill=head_fill, align=align,
+                     page_break=page_break)
+            para, new, notes = hb._body[-1], hb._new, list(hb.copy_notes)
+        self._merge_header_blocks(new)
+        self.table_notes = getattr(self, "table_notes", []) + notes
+        return _drop_lineseg(para)
+
+    def delete_block(self, needle, occurrence=0):
+        """Remove the body-level paragraph holding `needle`, table and all.
+
+        For the 【작성방법】/【작성 개요】 boxes and "(예시)" tables a form tells you
+        to delete before submitting. Deleting the paragraph removes its table
+        with it, so no hp:tbl is left outside a run.
+        """
+        a, b = self._block_span(self._find(needle, occurrence))
+        self.section = self.section[:a] + self.section[b:]
+        return self
+
+    def insert_table_after(self, needle, rows, occurrence=0, **kw):
+        """Put a new table right after the body-level block holding `needle`.
+
+        `rows` is a list of lists of strings, as hwpx-build's table() takes it;
+        "\\n" inside a cell starts a new paragraph there. Keyword arguments are
+        passed through (widths_mm, header, size, face, head_fill, align).
+        """
+        para = self._table_para(rows, **kw)
+        _, b = self._block_span(self._find(needle, occurrence))
+        self.section = self.section[:b] + para + self.section[b:]
+        return self
+
+    def replace_table(self, needle_in_table, rows, occurrence=0, **kw):
+        """Swap the table holding `needle_in_table` for a new one.
+
+        The shape may differ — this is the one the row tools cannot do, since
+        `add_table_row` only ever adds a row of the same width. The caption
+        usually lives in the table's own first row, so pass it as `rows[0]`.
+        """
+        para = self._table_para(rows, **kw)
+        pos = self._find(needle_in_table, occurrence)
+        self._table(pos)                      # raises if the needle is not in a table
+        a, b = self._block_span(pos)
+        self.section = self.section[:a] + para + self.section[b:]
+        return self
+
     def _edit_row(self, pos, index, fn):
         """Replace row `index` of the table around `pos`: fn(col, cell) → cell."""
         ta, _, spans = self._table(pos)
@@ -1023,6 +1158,15 @@ class Hwpx:
                 r["xml_ok"] = True
             except ET.ParseError as e:
                 r["xml_ok"] = f"ParseError: {e}"
+        # A table or a picture has to sit inside an hp:run. delete_block() and
+        # replace_table() cut and paste whole paragraphs, and a cut that left a
+        # control behind outside a run passed every other check here while
+        # Hangul read the file as damaged (issue #28). Counted by stripping the
+        # runs and seeing whether any control survives.
+        stripped = re.sub(r"<hp:run\b.*?</hp:run>", "", section, flags=re.S)
+        stripped = re.sub(r"<hp:run\b[^>]*/>", "", stripped)
+        r["controls_outside_run"] = {"tbl": stripped.count("<hp:tbl "),
+                                     "pic": stripped.count("<hp:pic ")}
         blocks = re.findall(r"<hh:charPr\b.*?</hh:charPr>", header, re.S)
         cnt = int(re.search(r'<hh:charProperties itemCnt="(\d+)">', header).group(1))
         ids = [re.match(r'<hh:charPr\b[^>]*?id="(\d+)"', b).group(1) for b in blocks]

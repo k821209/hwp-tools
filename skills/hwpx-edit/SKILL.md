@@ -156,6 +156,38 @@ row brings its shading along, so clear it first.
 A label that occurs in several tables needs `occurrence=`: the first match may
 be in another table.
 
+### Whole blocks: delete, insert, replace a table
+
+The row tools above only ever change a table that is already there and already
+the right width. Filling an official form needs three more things, and without
+them the work ends in **redrawing the form by hand** — which passes every check
+here and differs only when someone holds it beside the original (issue #28).
+
+```python
+doc.delete_block("긴 서술형")                    # the 【작성방법】 box, table and all
+doc.replace_table("이수 체계 및 로드맵", rows)    # a "(예시)" table → yours, any shape
+doc.insert_table_after("2. 로드맵", rows)        # a table where the form left a blank
+```
+
+- `delete_block(needle)` removes the **body-level** paragraph holding `needle`,
+  so a box whose text sits inside a cell goes with its table. It finds that
+  paragraph by scanning the section's top-level ones, not by walking outwards:
+  `_span()` wants a position inside its construct, and just before a
+  paragraph's open tag it runs on to the section's FIRST paragraph — the one
+  carrying `hp:secPr`, so the page setup went with it.
+- `replace_table()` is the one `add_table_row()` cannot stand in for: a form's
+  example table usually differs from yours in its **column** count, not just
+  its rows. The caption normally lives in the table's own first row — pass it
+  as `rows[0]`.
+- The table XML is **hwpx-build's**, imported rather than reimplemented, and
+  the builder is handed the document as it stands (a temporary copy) so that
+  the charPr/paraPr/borderFill ids it writes are the ids those blocks take when
+  appended to this header. Pasted with the source's own ids a table points at
+  whatever the target holds under those numbers — other borders, other fonts —
+  and every structural check still passes.
+- `verify()["controls_outside_run"]` is the guard these need: a cut that left
+  an `hp:tbl` or `hp:pic` outside an `hp:run` used to pass everything here.
+
 Confirmed in desktop Hangul by a person (2026-12-04): a Hangul-saved form with
 blank lines filled (automatic bullets kept), a header-only table filled, three
 coloured rows added and text appended in the original colour — the edit that
