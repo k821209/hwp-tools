@@ -35,7 +35,7 @@ mark = doc.pick_unused_color()
 doc.append_run("공동연구 수행중", " 후속 논문 1편을 게재하였음.", color=mark)
 doc.add_memo("3,500천원", "집계표의 합계와 맞지 않습니다.", author="reviewer")
 doc.fill_cell("소명 내용", ["○ 첫째 항목", "○ 둘째 항목"])      # a form cell beside its label
-doc.delete_block("【작성방법】")                                 # a box the form says to remove
+doc.delete_block("긴 서술형")                                    # the box the form says to remove
 doc.replace_table("[표Ⅰ-2]", [["단계", "교과목"], ["기초", "…"]]) # an example table → yours
 doc.insert_image_after("결과 요약", "fig1.png", width_mm=150)   # BinData + manifest handled
 doc.strip_linesegarray()          # required, and last

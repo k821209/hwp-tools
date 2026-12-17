@@ -163,7 +163,13 @@ less to get right than anchoring it.
 
 `cellAddr` is zero-based and must be dense and correct — it is the grid, not a
 hint. `cellSz height` and the column widths are layout; widths should sum to the
-table's `hp:sz width`, and Hangul adjusts heights on open.
+table's `hp:sz width`. A row is NOT reliably grown to its text on open: in the
+Android Hancom viewer (which the author finds normally agrees with desktop
+Hangul) two-line cells at 160% line spacing in 7 mm rows printed over both
+rules, 2026-12-17. So `table()` writes
+each row's height from its text — n lines × size × spacing, less the spacing
+under the last line, plus the top and bottom cell margins, never below 2000 —
+and the table's `hp:sz height` as their sum.
 
 ## Images
 

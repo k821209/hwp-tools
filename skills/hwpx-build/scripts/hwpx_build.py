@@ -1046,6 +1046,23 @@ class HwpxBuilder:
         return self
 
     _CELL_PAD = 1020        # inMargin left + right, HWPUNIT
+    _CELL_VPAD = 282        # inMargin top + bottom, HWPUNIT
+    _MIN_ROW = 2000         # the 7 mm row a short table has always had
+
+    @classmethod
+    def _row_height(cls, row, widths, size, bold, spacing):
+        """cellSz height for a row: the 7 mm it always had, or what its
+        tallest cell's text needs if that is more.
+
+        A row is not reliably grown to its text on open: in the Android Hancom
+        viewer a two-line cell of a table worn in a form's 160% line spacing
+        printed over both its rules in a 2000 row. A cell's text is
+        n lines × (size × spacing) less the spacing under the last line."""
+        em = size * 100.0
+        pitch = em * spacing / 100.0
+        need = max(_cell_lines(str(v), (w - cls._CELL_PAD) / em, bold)
+                   for v, w in zip(row, widths))
+        return max(cls._MIN_ROW, int(round(need * pitch - (pitch - em))) + cls._CELL_VPAD)
 
     def _table_lines(self, rows, widths, size, header=True):
         """Estimated height of a table in lines: per row, its tallest cell."""
@@ -1160,16 +1177,20 @@ class HwpxBuilder:
                                edges=("left", "right", "top", "bottom"))
         cell_pp = self.parapr(align="LEFT", line_spacing=130)
 
-        trs = []
+        trs, total_h = [], 0
         for ri, row in enumerate(rows):
             bold = header and ri == 0
+            h = self._row_height(row, widths, size, bold, 130)
+            total_h += h
             trs.append("<hp:tr>" + "".join(
                 self._tc([(ln, cell_pp, size, bold) for ln in str(val).split("\n")],
-                         ri, ci, 1, 1, widths[ci], 2000,
+                         ri, ci, 1, 1, widths[ci], h,
                          head if bold else grid, face, header=bold)
                 for ci, val in enumerate(row)) + "</hp:tr>")
         tbl = self._tbl(trs, len(rows), ncol, sum(widths), grid, page_break, inline,
                         align, repeat_header=True)
+        tbl = re.sub(r'(<hp:sz width="\d+" widthRelTo="ABSOLUTE" height=")\d+',
+                     r"\g<1>%d" % total_h, tbl, count=1)
         return self._place_table(tbl, align, size, face)
 
     # ------------------------------------------------------------ copy_table

@@ -85,7 +85,7 @@ doc.insert_image_after("결과 요약", "fig1.png", width_mm=150)   # a picture 
 doc.fill_cell_image("첨부 그림", "fig2.png", col=1)             # an empty cell, at its width
 doc.delete_block("긴 서술형")                    # a form's 【작성방법】 box, table and all
 doc.replace_table("[표Ⅰ-2]", [["단계", "교과목"], ["기초", "…"]])  # any shape; caption kept
-doc.replace_text("(예시)", "")                   # text inside one run
+doc.replace_text("(예시)", "", within="[표Ⅰ-2]")   # text inside one run, that caption only
 doc.add_memo("3,500천원", "집계표의 합계와 맞지 않습니다.", author="reviewer")
 
 doc.strip_linesegarray()               # REQUIRED, last
@@ -169,7 +169,7 @@ here and differs only when someone holds it beside the original (issue #28).
 ```python
 doc.delete_block("긴 서술형")                    # the 【작성방법】 box, table and all
 doc.replace_table("[표Ⅰ-2]", rows)              # a "(예시)" table → yours, any shape
-doc.replace_text("(예시)", "")                   # …and the caption without "(예시)"
+doc.replace_text("(예시)", "", within="[표Ⅰ-2]")   # …its caption without "(예시)"
 doc.insert_table_after("1.1. 교과목 기본 정보", rows)  # a table where the form left room
 ```
 
@@ -198,7 +198,12 @@ doc.insert_table_after("1.1. 교과목 기본 정보", rows)  # a table where th
 - **The look is the form's.** `replace_table()` dresses the new cells in the
   old table's: the head row in the old head row's font, paragraph shape,
   borders and shading, body rows in a body row's (`keep_look=False` for the
-  builder's own look). The last row takes only the old table's **bottom
+  builder's own look). Each is read per column — first, middle and last
+  cell — not once per row: a form's label column is often a bullet-less,
+  bold paragraph beside bulleted text columns, and one shape for the whole
+  row put a bullet on every label (#30). A bullet paragraph the form drew
+  without a hanging indent comes across as it is — its wrapped lines start
+  at the cell's left edge, as in the form. The last row takes only the old table's **bottom
   rule**, not its last row's borders: that row is often one boxed "합계"
   cell, and copied whole it drew side rules the rows above did not have.
   `insert_table_after(..., like="[표Ⅱ-1.1]")` does the same from any table
@@ -207,12 +212,43 @@ doc.insert_table_after("1.1. 교과목 기본 정보", rows)  # a table where th
   holding the two side by side sees. (The Android viewer has no 휴먼명조 and
   draws the form's tables in a Gothic, so there the difference looked like
   serif against sans.)
-- **A table of contents comes first.** A heading's text occurs in the 목차
-  before the body, so `"1. 연구 배경 및 …"` with `occurrence=0` lands in the
-  table of contents: pass `occurrence=1`. Check `doc.deleted` after a delete
-  for the same reason.
+- **The text colour is not part of the look.** A form writes its "(예시)" rows
+  in blue to mark them as something to replace, and wearing the sample's charPr
+  unchanged published OUR content in placeholder blue — every body row of a
+  replaced [표Ⅰ-2] came out `#0000FF`, caught by a person in the viewer.
+  `keep_look`/`like=` recolour to black; `text_color="#RRGGBB"` picks another,
+  `text_color=None` inherits the sample's.
+- **Row heights follow the text in the look it wears.** The form's 160% line
+  spacing makes a two-line cell about 10 mm tall, not the 7 mm the builder
+  writes for every row, and the row is not grown to its text on open: in the
+  Android Hancom viewer the replaced rubric's two-line cells printed over
+  their top and bottom rules (the author finds the viewer and desktop Hangul
+  normally agree). After the look is applied, each row's
+  height is estimated from its cells' text, font size and line spacing (rows
+  only grow, never below 7 mm).
+- **A needle must say which one it means.** `delete_block`, `replace_table`,
+  `insert_table_after` (and its `like=`) and `replace_text` raise when the
+  needle occurs more than once, and list each place — a 목차 line is marked
+  `← 목차로 보임`:
+
+  ```
+  '2. 학과 AI 융합 교육 로드맵' occurs 2 times; pass occurrence= or within= to say which:
+    occurrence=0: 2. 학과 AI 융합 교육 로드맵 0  ← 목차로 보임
+    occurrence=1: 2. 학과 AI 융합 교육 로드맵 (이수 체계)
+  ```
+
+  Taking the first match put a table into the table of contents and took
+  "(예시)" off the wrong caption, three times in one session (#29). Pass
+  `occurrence=` from that list, or `within=` (below). To delete every box,
+  repeat `delete_block("【작성방법】", occurrence=0)`. Check `doc.deleted`.
 - `replace_text(needle, new)` changes text inside the one run that holds it,
   keeping the run's look; a needle across two runs raises (see `runs_in()`).
+  **Scope it with `within=`, not by counting.** `within=` looks only inside
+  the body-level block holding THAT needle, so
+  `replace_text("(예시)", "", within="[표Ⅰ-2]")` takes that table's caption
+  whatever its number in the file; the block tools take `within=` too. (A
+  caption is often three runs — the title, a space, "(예시)" — so the needle
+  is `"(예시)"`, not `" (예시)"`.)
 - `verify()` guards these: `controls_outside_run` (a table or picture whose
   nearest `hp:run`/`hp:p` above it is a paragraph, read from the XML tree) and
   `placeholders_left` (a builder value such as the gap under a table,

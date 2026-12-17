@@ -409,15 +409,73 @@ class Hwpx:
         self._touch(a + 6)
         return self
 
-    def replace_text(self, needle, new, occurrence=0):
+    def _hits(self, needle, start=0, end=None):
+        """Every position of `needle` in [start, end), memo bodies left out."""
+        xn, end = _esc(needle), len(self.section) if end is None else end
+        memos = [(m.start(), m.end()) for m in
+                 re.finditer(r"<hp:fieldBegin\b.*?</hp:fieldBegin>", self.section, re.S)]
+        out, i = [], self.section.find(xn, start, end)
+        while i >= 0:
+            if not any(x <= i < y for x, y in memos):
+                out.append(i)
+            i = self.section.find(xn, i + len(xn), end)
+        return out
+
+    def _locate(self, needle, occurrence=None, within=None, within_occurrence=None):
+        """Position of `needle`, for the tools that cut, insert or replace.
+
+        `occurrence=None` means the needle must be there ONCE. On a form a
+        heading's text is in the 목차 too, and " (예시)" is in every caption
+        and in the 【작성방법】 boxes, so counting to the right one is
+        knowable only by trying — three edits landed elsewhere that way, one
+        a table put into the table of contents. An ambiguous needle raises
+        and lists where each one is; pass `occurrence=` to pick one, or
+        `within=` to look only inside the body-level block holding THAT
+        needle (the caption of the table that holds "생물빅데이터통계").
+        """
+        a, b = 0, len(self.section)
+        if within is not None:
+            a, b = self._block_span(self._locate(within, within_occurrence))
+        hits = self._hits(needle, a, b)
+        where = f" inside the block holding {within!r}" if within is not None else ""
+        if not hits:
+            raise HwpxError(f"{needle!r} not found{where} — it may straddle two runs; "
+                            "see runs_in()")
+        if occurrence is None:
+            if len(hits) == 1:
+                return hits[0]
+            lines = []
+            for k, h in enumerate(hits[:8]):
+                x, y = self._block_span(h)
+                blk = self.section[x:y]
+                toc = "  ← 목차로 보임" if re.search(r'<hp:tab\b[^>]*\bleader="[1-9]', _own(blk)) else ""
+                text = " ".join(_plain(blk).split())[:50]
+                lines.append(f"  occurrence={k}: {text}{toc}")
+            if len(hits) > 8:
+                lines.append(f"  … and {len(hits) - 8} more")
+            raise HwpxError(f"{needle!r} occurs {len(hits)} times{where}; pass occurrence= "
+                            "or within= to say which:\n" + "\n".join(lines))
+        if not 0 <= occurrence < len(hits):
+            raise HwpxError(f"{needle!r} occurs {len(hits)} times{where}; "
+                            f"no occurrence {occurrence}")
+        return hits[occurrence]
+
+    def replace_text(self, needle, new, occurrence=None, within=None, within_occurrence=None):
         """Replace `needle` with `new` inside the one run that holds it.
 
         The run keeps its look. For a form's own words — "(예시)" in a table
         caption, "OO학부(과)" on the cover. `new=""` removes the needle. A
         needle that straddles two runs raises; runs_in() shows the boundary.
+
+        A needle found more than once raises with the list of where (see
+        `_locate`); `within=` scopes the search to the body-level block holding
+        THAT needle — `replace_text("(예시)", "", within="생물빅데이터통계")`
+        takes the caption of the table that holds that text, whatever its
+        number in the file. A caption is often three runs (the title, a space,
+        "(예시)"), so the needle is "(예시)", not " (예시)".
         """
         xn = _esc(needle)
-        pos = self._find(needle, occurrence)
+        pos = self._locate(needle, occurrence, within, within_occurrence)
         ts = self.section.rfind("<hp:t", 0, pos)
         te = self.section.find("</hp:t>", pos)
         if self.section.rfind("</hp:t>", 0, pos) > ts or pos + len(xn) > te:
@@ -727,7 +785,7 @@ class Hwpx:
         a, b = _top_spans(para, "<hp:tbl ", "</hp:tbl>")[0]
         return _drop_lineseg(para), para[a:b]
 
-    def delete_block(self, needle, occurrence=0):
+    def delete_block(self, needle, occurrence=None, within=None, within_occurrence=None):
         """Remove the body-level paragraph holding `needle`, table and all.
 
         For the 【작성방법】/【작성 개요】 boxes a form tells you to delete before
@@ -737,7 +795,7 @@ class Hwpx:
         the document's first paragraph cannot take the page setup with it.
         What was removed is appended to `self.deleted`, as plain text.
         """
-        pos = self._find(needle, occurrence)
+        pos = self._locate(needle, occurrence, within, within_occurrence)
         a, b = self._block_span(pos)
         para = self.section[a:b]
         tbls = [(a + x, a + y) for x, y in _top_spans(para, "<hp:tbl ", "</hp:tbl>")]
@@ -778,15 +836,29 @@ class Hwpx:
         if not rows:
             raise HwpxError("the table to copy the look of has no rows")
 
+        def edges(xs):
+            return (xs[0], xs[len(xs) // 2] if len(xs) > 2 else xs[-1], xs[-1])
+
+        def common(pattern, text):
+            c = Counter(re.findall(pattern, text))
+            return c.most_common(1)[0][0] if c else None
+
+        cp_pat, pp_pat = r'<hp:run charPrIDRef="(\d+)"', r'paraPrIDRef="(\d+)"'
+
         def sample(row):
+            # Per column, like the borders: a form's label column is often
+            # another paragraph shape (no bullet) and font (bold) than the
+            # columns beside it, and one shape for the row put a bullet on
+            # every label (#30). An empty cell takes the row's.
             cells = [row[a:b] for a, b in _top_spans(row, "<hp:tc ", "</hp:tc>")]
             bfs = [re.search(r'borderFillIDRef="(\d+)"', c).group(1) for c in cells]
-            own = "".join(_own(c) for c in cells)
-            cps = Counter(re.findall(r'<hp:run charPrIDRef="(\d+)"', own))
-            pps = Counter(re.findall(r'paraPrIDRef="(\d+)"', own))
-            return {"bf": (bfs[0], bfs[len(bfs) // 2] if len(bfs) > 2 else bfs[-1], bfs[-1]),
-                    "cp": cps.most_common(1)[0][0] if cps else None,
-                    "pp": pps.most_common(1)[0][0] if pps else None,
+            own = [_own(c) for c in cells]
+            row_cp, row_pp = common(cp_pat, "".join(own)), common(pp_pat, "".join(own))
+            cps = [common(cp_pat, o) or row_cp for o in own]
+            pps = [common(pp_pat, o) or row_pp for o in own]
+            return {"bf": edges(bfs),
+                    "cp": edges(cps) if row_cp else None,
+                    "pp": edges(pps) if row_pp else None,
                     "n": len(cells)}
         looks = [sample(r) for r in rows]
         rest = looks[1:] or looks
@@ -824,15 +896,46 @@ class Hwpx:
         self.header = self.header.replace("</hh:borderFills>", want + "</hh:borderFills>", 1)
         return str(new)
 
-    def _wear(self, tbl, look, header=True):
-        """`tbl` (a table hwpx-build made) in the look `_look_of` read."""
+    def _charpr_color(self, cp):
+        m = re.search(r'<hh:charPr\b[^>]*?\bid="%s"[^>]*' % re.escape(str(cp)),
+                      self.header + "".join(self._new_charpr))
+        if not m:
+            return None
+        c = re.search(r'textColor="([^"]+)"', m.group(0))
+        return c.group(1) if c else None
+
+    def _wear(self, tbl, look, header=True, text_color="#000000"):
+        """`tbl` (a table hwpx-build made) in the look `_look_of` read.
+
+        `text_color` is NOT part of the look. A form writes its "(예시)" rows
+        in blue to mark them as something to replace, so wearing the sample's
+        charPr unchanged published our own content in placeholder blue — seen
+        on the AI-X form, where every body row of the replaced [표Ⅰ-2] came out
+        #0000FF. The face, size and weight are the look and are kept; the
+        colour is recoloured to `text_color`, or inherited when it is None.
+        """
+        def recolor(sample):
+            cps = sample.get("cp")
+            if cps is None or text_color is None:
+                return sample
+            done = {}
+            for cp in cps:
+                if cp not in done:
+                    cur = self._charpr_color(cp)
+                    done[cp] = (cp if cur and cur.upper() == text_color.upper()
+                                else self.clone_charpr(cp, text_color))
+            return {**sample, "cp": tuple(done[cp] for cp in cps)}
+
+        look = {**look, "head": recolor(look["head"]), "body": recolor(look["body"])}
+
         def dress(cell, sample, edge_bf, col, ncol):
             k = 0 if col == 0 else 2 if col == ncol - 1 else 1
             cell = re.sub(r'borderFillIDRef="\d+"', f'borderFillIDRef="{edge_bf[k]}"', cell, count=1)
             if sample["pp"]:
-                cell = re.sub(r'paraPrIDRef="\d+"', f'paraPrIDRef="{sample["pp"]}"', cell)
+                cell = re.sub(r'paraPrIDRef="\d+"', f'paraPrIDRef="{sample["pp"][k]}"', cell)
             if sample["cp"]:
-                cell = re.sub(r'<hp:run charPrIDRef="\d+"', f'<hp:run charPrIDRef="{sample["cp"]}"', cell)
+                cell = re.sub(r'<hp:run charPrIDRef="\d+"',
+                              f'<hp:run charPrIDRef="{sample["cp"][k]}"', cell)
             return cell
 
         inner_a = tbl.index(">") + 1
@@ -855,7 +958,88 @@ class Hwpx:
         return re.sub(r'(<hp:tbl\b[^>]*?\bborderFillIDRef=")\d+', r"\g<1>" + look["tbl_bf"],
                       tbl, count=1)
 
-    def insert_table_after(self, needle, rows, occurrence=0, like=None, like_occurrence=0, **kw):
+    def _shape_block(self, kind, id_):
+        """The hh:charPr / hh:paraPr block `id_`, pending clones included."""
+        pend = self._new_charpr if kind == "charPr" else self._new_parapr
+        m = re.search(r'<hh:%s\b[^>]*?\bid="%s".*?</hh:%s>' % (kind, re.escape(str(id_)), kind),
+                      self.header + "".join(pend), re.S)
+        return m.group(0) if m else None
+
+    def _fit_rows(self, tbl):
+        """Row heights of a NEW table, from the text its cells now hold in the
+        font and line spacing they now wear.
+
+        hwpx-build writes the height for its own 10 pt / 130% cells; dressed in
+        a form's look the cells are another size and spacing (160% on the AI-X
+        form), and two-line cells printed over their top and bottom rules in
+        the Android Hancom viewer: a row is not grown to its text on open.
+        The height is the one Hangul itself gives a row — the tallest cell's
+        lines less the spacing under its last, plus the cell margins (exact on
+        338 of 904 rows read from Hangul-saved files, against 107 counting the
+        last spacing). Rows only grow here, and never below 7 mm. Cells
+        spanning rows are left alone (a new table has none)."""
+        hb = _builder()
+        head = tbl[:tbl.index("<hp:tr>")]
+        im = re.search(r'<hp:inMargin left="(\d+)" right="(\d+)" top="(\d+)" bottom="(\d+)"', head)
+        tmarg = tuple(int(x) for x in im.groups()) if im else (510, 510, 141, 141)
+        spans = _top_spans(tbl, "<hp:tr>", "</hp:tr>")
+        out, last, total = [], 0, 0
+        for a, b in spans:
+            row = tbl[a:b]
+            cells = _top_spans(row, "<hp:tc ", "</hp:tc>")
+            need = 0
+            for x, y in cells:
+                tc = row[x:y]
+                if 'rowSpan="1"' not in tc:
+                    continue
+                w = int(re.search(r'<hp:cellSz width="(\d+)"', tc).group(1))
+                l, r, t, bt = tmarg
+                if 'hasMargin="1"' in tc[:tc.index(">")]:
+                    cm = re.search(r'<hp:cellMargin left="(\d+)" right="(\d+)" top="(\d+)" '
+                                   r'bottom="(\d+)"', tc)
+                    l, r, t, bt = (int(v) for v in cm.groups())
+                h, last_gap = 0.0, 0.0
+                for p in re.findall(r"<hp:p\b.*?</hp:p>", tc, re.S):
+                    cpb = self._shape_block("charPr", re.search(r'charPrIDRef="(\d+)"', p).group(1)
+                                            if 'charPrIDRef="' in p else "0") or ""
+                    ppb = self._shape_block("paraPr", re.search(r'paraPrIDRef="(\d+)"', p).group(1)) or ""
+                    em = float(re.search(r'\bheight="(\d+)"', cpb).group(1)) if cpb else 1000.0
+                    ls = re.search(r'<hh:lineSpacing type="(\w+)" value="(\d+)"', ppb)
+                    kind, val = (ls.group(1), int(ls.group(2))) if ls else ("PERCENT", 160)
+                    pitch = (em * val / 100.0 if kind == "PERCENT" else
+                             max(em, val) if kind == "AT_LEAST" else
+                             em + val if kind == "BETWEEN_LINES" else float(val))
+                    mg = {}
+                    for k, v in re.findall(r'<hc:(intent|left|right|prev|next) value="(-?\d+)"', ppb):
+                        mg.setdefault(k, int(v))         # the hp:case branch comes first
+                    cap = (w - l - r - mg.get("left", 0) - mg.get("right", 0)
+                           - max(0, -mg.get("intent", 0))) / em
+                    # What takes room on the first line before the text: a
+                    # positive first-line indent, and an automatic bullet or
+                    # number — on the AI-X form a bullet glyph plus a 50% gap,
+                    # 1.5 em, which wrapped "단계별 실습으로 보완한다" in a
+                    # row sized for one line.
+                    lead = max(0, mg.get("intent", 0)) / em
+                    hd = re.search(r'<hh:heading type="(\w+)"', ppb)
+                    if hd and hd.group(1) in ("BULLET", "NUMBER"):
+                        lead += 1.5
+                    text = "가" * int(lead) + " " * int(round((lead - int(lead)) * 2)) + _plain(p)
+                    n = hb._cell_lines(text, cap, "<hh:bold/>" in cpb)
+                    h += mg.get("prev", 0) + n * pitch + mg.get("next", 0)
+                    last_gap = pitch - em + mg.get("next", 0)
+                need = max(need, int(round(h - last_gap)) + t + bt)
+            cur = int(re.search(r'<hp:cellSz width="\d+" height="(\d+)"', row).group(1))
+            hgt = max(cur, 2000, need)
+            total += hgt
+            out.append(tbl[last:a] + re.sub(r'(<hp:cellSz width="\d+" height=")\d+',
+                                            r"\g<1>%d" % hgt, row))
+            last = b
+        tbl = "".join(out) + tbl[last:]
+        return re.sub(r'(<hp:sz width="\d+" widthRelTo="\w+" height=")\d+',
+                      r"\g<1>%d" % total, tbl, count=1)
+
+    def insert_table_after(self, needle, rows, occurrence=None, like=None, like_occurrence=None,
+                           within=None, within_occurrence=None, **kw):
         """Put a new table right after the body-level block holding `needle`.
 
         `rows` is a list of lists of strings, as hwpx-build's table() takes it;
@@ -869,18 +1053,21 @@ class Hwpx:
         it the look is hwpx-build's (함초롬바탕 or whatever the header's first
         font is), which beside a form's own tables is a different font.
         """
-        _, b = self._block_span(self._find(needle, occurrence))
+        text_color = kw.pop("text_color", "#000000")
+        _, b = self._block_span(self._locate(needle, occurrence, within, within_occurrence))
         look = None
         if like is not None:
-            la, lb, _ = self._table(self._find(like, like_occurrence))
+            la, lb, _ = self._table(self._locate(like, like_occurrence))
             look = self._look_of(self.section[la:lb])
         para, tbl = self._new_tbl(rows, **kw)
         if look:
-            para = para.replace(tbl, self._wear(tbl, look, kw.get("header", True)), 1)
+            para = para.replace(
+                tbl, self._fit_rows(self._wear(tbl, look, kw.get("header", True), text_color)), 1)
         self.section = self.section[:b] + para + self.section[b:]
         return self
 
-    def replace_table(self, needle_in_table, rows, occurrence=0, keep_look=True, **kw):
+    def replace_table(self, needle_in_table, rows, occurrence=None, keep_look=True,
+                      within=None, within_occurrence=None, **kw):
         """Swap the table holding `needle_in_table` for a new one, in place.
 
         The shape may differ — the one change the row tools cannot make, since
@@ -900,7 +1087,8 @@ class Hwpx:
         `size`/`face`/`head_fill` then have no effect. `keep_look=False` gives
         hwpx-build's look instead.
         """
-        pos = self._find(needle_in_table, occurrence)
+        text_color = kw.pop("text_color", "#000000")
+        pos = self._locate(needle_in_table, occurrence, within, within_occurrence)
         try:
             ta, tb, _ = self._table(pos)
         except HwpxError:
@@ -910,7 +1098,8 @@ class Hwpx:
         width = int(re.search(r'<hp:sz width="(\d+)"', head).group(1))
         _, tbl = self._new_tbl(rows, width=width, **kw)
         if keep_look:
-            tbl = self._wear(tbl, self._look_of(old), kw.get("header", True))
+            tbl = self._fit_rows(self._wear(tbl, self._look_of(old), kw.get("header", True),
+                                            text_color))
         oid = re.match(r'<hp:tbl id="(\d+)"', old).group(1)
         tbl = re.sub(r'(<hp:tbl id=")\d+', r"\g<1>" + oid, tbl, count=1)
         for attr in ("zOrder", "textWrap", "textFlow"):
