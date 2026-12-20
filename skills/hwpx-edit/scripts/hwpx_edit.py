@@ -195,6 +195,15 @@ _CAPTION = re.compile(r"<hp:caption\b.*?</hp:caption>", re.S)
 _TITLE = re.compile(r"[\[<〈【(]?\s*(?:표|그림|Table|Fig)", re.I)
 
 
+_NUM = r"[\dⅠ-Ⅻ]+(?:\s*[-–.]\s*[\dⅠ-Ⅻ]+)*"
+#: A paragraph that IS a table's title: "[표Ⅱ-4.2] 과정 …", "표 3-1. 정렬 …",
+#: "Table 5-1. …" — the number closed by its bracket or a full stop.
+_TITLE_PARA = re.compile(r"(?:[\[<〈【(]\s*(?:표|Table)\s*%s\s*[\]>〉】)]|(?:표|Table)\s*%s\s*[.:])(?=\s|$)"
+                         % (_NUM, _NUM), re.I)
+#: One that may be: "표 3은 …다" is a sentence, "[표 1]제목" a title.
+_TITLE_MAYBE = re.compile(r"[\[<〈【(]?\s*(?:표|Table)\s*[\dⅠ-Ⅻ]", re.I)
+
+
 def _captions(section: str) -> dict:
     """Captions of more than one paragraph, and those of them with two titles.
 
@@ -1322,6 +1331,61 @@ class Hwpx:
         h = int(re.search(r'\bheight="(\d+)"', page.group(0)).group(1))
         return h - sum(int(v) for v in m.values())
 
+    def _para_above(self, tbl_at):
+        """Span of the paragraph right before the one holding the table that
+        starts at `tbl_at` — its sibling, in the body or in the same cell."""
+        a, _ = self._para_span(tbl_at)
+        if not self.section[:a].endswith("</hp:p>"):
+            return None
+        x, y = self._para_span(a - 1)
+        return (x, y) if y == a else None
+
+    def _retitle(self, span, text, text_color):
+        """The paragraph at `span` with `text` for its words: in the look of
+        its first run that has any, the other text runs dropped. What is not
+        text (a bookmark) stays."""
+        a, b = span
+        para = self.section[a:b]
+        if "<hp:autoNum" in para or "<hp:tbl " in para:
+            raise HwpxError("the title above that table is not plain text (it numbers itself, or "
+                            "holds a table); change its words with replace_text()")
+        if "\n" in str(text):
+            raise HwpxError("the title above that table is one paragraph; give one line")
+        done = False
+
+        def run(m):
+            nonlocal done
+            if re.sub(r"<hp:t(?:\s[^>]*)?>.*?</hp:t>|<hp:t/>", "", m.group(2), flags=re.S).strip():
+                return m.group(0)                # holds something besides text
+            if done or not _plain(m.group(2)).strip():
+                return ""
+            done = True
+            cp = m.group(1)
+            if text_color and (self._charpr_color(cp) or "").upper() != text_color.upper():
+                cp = self.clone_charpr(cp, text_color)
+            return _RUN.format(cp=cp, t=_esc(str(text)))
+        new = re.sub(r'<hp:run charPrIDRef="(\d+)"[^>]*(?<!/)>(.*?)</hp:run>', run, para, flags=re.S)
+        if not done:
+            raise HwpxError("the title above that table is not in plain text runs; "
+                            "change its words with replace_text()")
+        self.section = self.section[:a] + new + self.section[b:]
+        self._touch(a + len("<hp:p "))
+        return self
+
+    def _titled_twice(self):
+        """[title paragraph, caption] of each table that has both."""
+        out = []
+        for m in _CAPTION.finditer(self.section):
+            cap = " ".join(_plain(m.group(0)).split())
+            at = self.section.rfind("<hp:tbl ", 0, m.start())
+            if not cap or at < 0 or "<hp:tr>" in self.section[at:m.start()]:
+                continue                         # a picture's caption
+            over = self._para_above(at)
+            words = " ".join(_plain(_own(self.section[over[0]:over[1]])).split()) if over else ""
+            if _TITLE_PARA.match(words):
+                out.append([words[:60], cap[:60]])
+        return out
+
     @staticmethod
     def _caption_of(tbl):
         """(start, end) of the table's own caption in `tbl`, or None."""
@@ -1365,13 +1429,24 @@ class Hwpx:
         return tbl[:i] + new + tbl[i:]
 
     def set_caption(self, needle_in_table, text, occurrence=None, within=None,
-                    within_occurrence=None, text_color="#000000"):
+                    within_occurrence=None, text_color="#000000", above="auto"):
         """Give the table holding `needle_in_table` the caption `text`, the
         whole of it, in the font its title had.
 
         The needle may be in the caption or in any cell; a cell's text is the
-        safer one, as the title may stand in the body too. A table with no
-        caption gets one shaped like the document's first."""
+        safer one, as the title may stand in the body too.
+
+        A table with no caption may have its title in the paragraph right
+        above it: one of the 19 on the AI-X form does, and a caption made
+        there left the table with two titles, the old one still saying
+        "(예시)" (#33). `above="auto"` rewrites that paragraph when it opens
+        like a title ("[표Ⅱ-4.2] …", "표 3-1. …"), raises when it only might
+        ("표 3은 …"), and otherwise gives the table a caption shaped like the
+        document's first. `above="absorb"` takes the paragraph above for the
+        title whatever it says; `above="ignore"` leaves it and makes a
+        caption."""
+        if above not in ("auto", "absorb", "ignore"):
+            raise HwpxError('above is "auto", "absorb" or "ignore"')
         pos = self._locate(needle_in_table, occurrence, within, within_occurrence)
         try:
             a, b, _ = self._table(pos)
@@ -1379,6 +1454,17 @@ class Hwpx:
             raise HwpxError(f"{needle_in_table!r} is not inside a table") from None
         tbl = self.section[a:b]
         old = self._caption_of(tbl)
+        if not old and above != "ignore":
+            over = self._para_above(a)
+            words = " ".join(_plain(_own(self.section[over[0]:over[1]])).split()) if over else ""
+            if above == "absorb" and not words:
+                raise HwpxError("there is no paragraph with text right above that table")
+            if above == "absorb" or _TITLE_PARA.match(words):
+                return self._retitle(over, text, text_color)
+            if _TITLE_MAYBE.match(words):
+                raise HwpxError(f"the paragraph above that table may be its title: {words[:60]!r}; "
+                                'pass above="absorb" to rewrite it, above="ignore" to leave it and '
+                                "add a caption")
         new = self._with_caption(tbl, text, tbl[old[0]:old[1]] if old else None, text_color)
         self.section = self.section[:a] + new + self.section[b:]
         self._touch(a)
@@ -1970,12 +2056,16 @@ class Hwpx:
         caps = [_captions(b) for b in bodies]
         r["captions"] = {"count": sum(c["count"] for c in caps),
                          "multi_paragraph": [m for c in caps for m in c["multi_paragraph"]],
-                         "two_titles": [m for c in caps for m in c["two_titles"]]}
+                         "two_titles": [m for c in caps for m in c["two_titles"]],
+                         "title_above": []}
         r["build_sentinels_left"] = sum(len(re.findall(r'="@@\w+@@"', b)) for b in bodies)
         found, toc = [], {"lines": 0, "zero": 0, "blank": 0}
         for b in bodies:
             probe = Hwpx.__new__(Hwpx)
             probe.section = b
+            # The same accident in its other shape: the old title left in the
+            # paragraph above, the new one made a caption (#33).
+            r["captions"]["title_above"] += probe._titled_twice()
             try:
                 found += probe.form_placeholders()
             except HwpxError:

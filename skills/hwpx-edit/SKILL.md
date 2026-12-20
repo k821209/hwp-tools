@@ -277,13 +277,19 @@ doc.insert_table_after("1.1. 교과목 기본 정보", rows)  # a table where th
   line, and the new caption printed over the old table's bottom rule. Use
   `set_caption()`, not a regex over "[표…]": the same text
   can stand in the body or the 목차.
+- **`set_caption()` also finds a title that is a paragraph above its table**
+  ("[표Ⅱ-4.2] …" on the AI-X form, "표 3-1. …") and rewrites it there instead
+  of adding a second title as a caption (#33). When that paragraph only might
+  be the title ("표 3은 …") it raises: `above="absorb"` takes it,
+  `above="ignore"` leaves it and adds a caption.
 - **A new table sits the way `like`'s does** (글자처럼 취급 or anchored). An
   anchored table with no room at the foot of a page moves to the next one and
   the text after it prints ahead of it: a "※" note about the table above came
   between the two. An inline table keeps its place but never splits, so one
   taller than half a page is anchored anyway; `inline=True/False` decides it.
 - `verify()["captions"]` lists captions of several paragraphs, and as
-  `two_titles` those holding two tables' titles — that accident. Several
+  `two_titles` those holding two tables' titles — that accident — and as
+  `title_above` the tables with both a title paragraph and a caption. Several
   paragraphs alone may be meant (a form keeps its "* / **" notes in one).
 
 ### What the form still leaves to fill
