@@ -85,6 +85,7 @@ doc.insert_image_after("결과 요약", "fig1.png", width_mm=150)   # a picture 
 doc.fill_cell_image("첨부 그림", "fig2.png", col=1)             # an empty cell, at its width
 doc.delete_block("긴 서술형")                    # a form's 【작성방법】 box, table and all
 doc.replace_table("[표Ⅰ-2]", [["단계", "교과목"], ["기초", "…"]])  # any shape; caption kept
+doc.insert_table_after("[표Ⅰ-2]", rows, like="[표Ⅰ-2]", caption="[표Ⅰ-3] …")  # titled, same look
 doc.replace_text("(예시)", "", within="[표Ⅰ-2]")   # text inside one run, that caption only
 doc.form_placeholders()                          # what the form still leaves to fill
 doc.set_toc_pages([1, 1, 2, 4])                  # 목차 pages, as read in Hangul
@@ -257,6 +258,29 @@ doc.insert_table_after("1.1. 교과목 기본 정보", rows)  # a table where th
   `bottom="@@GAP@@"`, that reached the file unfilled — the first version of
   these tools wrote exactly that, and every other check passed).
 
+- **A table's title is its caption, not a paragraph near it.** On a form the
+  "[표Ⅱ-3.2] …" line is an `hp:caption` inside the table:
+
+  ```python
+  doc.insert_table_after("[표Ⅱ-3.2] AI-X", rows, like="[표Ⅱ-3.2] AI-X",
+                         caption="[표Ⅱ-3.3] 검증 항목의 자동화")   # a second table, titled
+  doc.set_caption("재현성", "[표Ⅱ-3.3] 새 제목")     # the table holding that cell text
+  doc.insert_paragraph_after("[표Ⅱ-3.3] 검증", text, pp, sid, cp, after_block=True)
+  ```
+
+  `insert_paragraph_after()` goes next to the innermost paragraph: in a cell,
+  that cell. In a caption it raises — the title of the next table went in as
+  the second line of this one's, and a later replace then hit the wrong one
+  (#32). `after_block=True` (also on `insert_image_after`) goes after the
+  whole table. Anything put straight under an anchored table raises that
+  table's bottom margin to 3 mm: the form keeps 0 there and relies on a blank
+  line, and the new caption printed over the old table's bottom rule. Use
+  `set_caption()`, not a regex over "[표…]": the same text
+  can stand in the body or the 목차.
+- `verify()["captions"]` lists captions of several paragraphs, and as
+  `two_titles` those holding two tables' titles — that accident. Several
+  paragraphs alone may be meant (a form keeps its "* / **" notes in one).
+
 ### What the form still leaves to fill
 
 Run `doc.form_placeholders()` first, as the work list, and read
@@ -294,6 +318,10 @@ Seen in the Android Hancom viewer by a person (2026-12-20), on the AI-X form:
 목차 numbers set (right-aligned at the end of the dots, one and two digits),
 others blanked with the dots kept, and "OO"/"○○" replaced in another colour
 with the text around them unchanged.
+
+Seen there the same day: a second table inserted under a replaced one with its
+own caption in the form's font, 3 mm clear of the table above, and a body
+paragraph put after it with `after_block=True`.
 
 Seen in the Android Hancom viewer by a person (2026-12-17), on the AI-X
 report form: two instruction boxes deleted, an inline captioned table and an

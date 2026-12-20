@@ -190,6 +190,28 @@ def _para_runs(section: str):
     return out
 
 
+_CAPTION = re.compile(r"<hp:caption\b.*?</hp:caption>", re.S)
+#: How a caption's title opens: "[표Ⅱ-3.2] …", "<표 1> …", "그림 2. …".
+_TITLE = re.compile(r"[\[<〈【(]?\s*(?:표|그림|Table|Fig)", re.I)
+
+
+def _captions(section: str) -> dict:
+    """Captions of more than one paragraph, and those of them with two titles.
+
+    Two titles is the next table's, put there by an insert anchored on the
+    caption. More than one paragraph alone may be meant: a form on hand keeps
+    its "* / ** / ***" notes in one."""
+    multi = []
+    caps = _CAPTION.findall(section)
+    for c in caps:
+        lines = [t for t in (" ".join(_plain(p + "</hp:p>").split())
+                             for p in c.split("</hp:p>")[:-1]) if t]
+        if len(lines) > 1:
+            multi.append([t[:60] for t in lines])
+    return {"count": len(caps), "multi_paragraph": multi,
+            "two_titles": [m for m in multi if sum(bool(_TITLE.match(t)) for t in m) > 1]}
+
+
 def _form_placeholders(section: str, extra=()):
     paras = _para_runs(section)
     if paras is None:
@@ -689,20 +711,62 @@ class Hwpx:
         return self.set_toc_pages([""] * len(self._toc_spans()))
 
     def insert_paragraph_after(self, needle, text, para_pr, style_id, char_pr,
-                               color=None, occurrence=0):
+                               color=None, occurrence=0, after_block=False):
         """Insert a new paragraph after the one holding `needle`.
+
+        With the needle in a table cell the paragraph goes into that cell;
+        `after_block=True` puts it in the body, after the whole table (the
+        place insert_table_after() uses). A needle in a CAPTION needs it: next
+        to that paragraph is still inside the caption, and a heading for the
+        next table became the second line of this one's (#32).
 
         Copy `para_pr`/`style_id`/`char_pr` from a sibling so the new paragraph
         inherits its look. No linesegarray is written: strip_linesegarray()
         would remove it anyway, and Hangul lays the paragraph out on open.
         """
-        _, b = self._para_span(self._find(needle, occurrence))
+        _, b = self._after(self._find(needle, occurrence), needle, after_block)
         cp = self.clone_charpr(char_pr, color) if color else str(char_pr)
         body = _RUN.format(cp=cp, t=_esc(text))
         self.section = (self.section[:b]
                         + _PARA.format(pp=para_pr, sid=style_id, body=body)
                         + self.section[b:])
         return self
+
+    def _block_with_gap(self, pos):
+        """The body-level block around `pos`, its table given 3 mm below when
+        something is about to go straight under it.
+
+        Under a table anchored to its paragraph the only space is the table's
+        own bottom outMargin; the next paragraph's space-before is ignored. A
+        form keeps 0 there and puts a blank line after the table, and what is
+        inserted goes in front of that line: the new table's caption printed
+        over the old one's bottom rule. 850 is what hwpx-build gives its own.
+        A block whose text runs on under the table is left as it is."""
+        a, b = self._block_span(pos)
+        block = self.section[a:b]
+        tbls = _top_spans(block, "<hp:tbl ", "</hp:tbl>")
+        if not tbls or _plain(_own(block)).strip():
+            return a, b
+        x, y = tbls[-1]
+        head = block[x:y][:block[x:y].index("<hp:tr>")]
+        m = re.search(r'(<hp:outMargin\b[^>]*\bbottom=")(\d+)', head)
+        if not m or int(m.group(2)) >= 850 or 'treatAsChar="0"' not in head:
+            return a, b
+        at = a + x + m.start(2)
+        self.section = self.section[:at] + "850" + self.section[a + x + m.end(2):]
+        self._touch(a + x)
+        return self._block_span(a + 1)
+
+    def _after(self, pos, needle, after_block):
+        """The paragraph a new one goes after: the innermost around `pos`, or
+        the body-level one. Refuses the inside of a caption."""
+        if after_block:
+            return self._block_with_gap(pos)
+        if any(m.start() < pos < m.end() for m in _CAPTION.finditer(self.section)):
+            raise HwpxError(f"{needle!r} is in a caption, and the new paragraph would become part "
+                            "of it; pass after_block=True to put it after the table, or use "
+                            "insert_table_after(caption=) for a new table's title")
+        return self._para_span(pos)
 
     def split_run(self, char_pr, before, middle, after, color=None):
         """Re-colour `middle` inside one run by splitting it into three.
@@ -1242,8 +1306,70 @@ class Hwpx:
         return re.sub(r'(<hp:sz width="\d+" widthRelTo="\w+" height=")\d+',
                       r"\g<1>%d" % total, tbl, count=1)
 
+    @staticmethod
+    def _caption_of(tbl):
+        """(start, end) of the table's own caption in `tbl`, or None."""
+        m = _CAPTION.search(tbl[:tbl.index("<hp:tr>")])
+        return m.span() if m else None
+
+    def _with_caption(self, tbl, text, sample=None, text_color="#000000"):
+        """`tbl` with `text` as its caption, a real hp:caption shaped like
+        `sample`'s (a caption; default the first in the document).
+
+        Position, gap and paragraph are the sample's, and the font is that of
+        the first run of its title: a form's caption is often three runs, the
+        last a blue "(예시)"."""
+        if sample is None:
+            sample = next((c for c in _CAPTION.findall(self.section) if "<hp:autoNum" not in c
+                           and re.search(r"<hp:t>[^<]*\S", c)), None)
+        if sample is None:
+            raise HwpxError("no table here has a caption to copy the shape of; put the title in "
+                            "a paragraph of its own with insert_paragraph_after()")
+        if "<hp:autoNum" in sample:
+            raise HwpxError("that caption numbers itself (hp:autoNum), and plain text would break "
+                            "the numbering; change its words with replace_text()")
+        para = sample[sample.index("<hp:p "):sample.index("</hp:p>")]
+        pr = re.search(r'paraPrIDRef="(\d+)" styleIDRef="(\d+)"', para)
+        runs = re.findall(r'<hp:run charPrIDRef="(\d+)"[^>]*>(.*?)</hp:run>', para, re.S)
+        cp = next((c for c, body in runs if _plain(body).strip()), runs[0][0] if runs else None)
+        if not pr or cp is None:
+            raise HwpxError("the caption to copy has no text to take the font of")
+        if text_color and (self._charpr_color(cp) or "").upper() != text_color.upper():
+            cp = self.clone_charpr(cp, text_color)
+        body = "".join(_PARA.format(pp=pr.group(1), sid=pr.group(2),
+                                    body=_RUN.format(cp=cp, t=_esc(ln)))
+                       for ln in str(text).split("\n"))
+        new = sample[:sample.index("<hp:p ")] + body + "</hp:subList></hp:caption>"
+        width = re.search(r'<hp:sz width="(\d+)"', tbl).group(1)
+        new = re.sub(r'\blastWidth="\d+"', f'lastWidth="{width}"', new, count=1)
+        old = self._caption_of(tbl)
+        if old:
+            return tbl[:old[0]] + new + tbl[old[1]:]
+        i = tbl.index("/>", tbl.index("<hp:outMargin")) + 2
+        return tbl[:i] + new + tbl[i:]
+
+    def set_caption(self, needle_in_table, text, occurrence=None, within=None,
+                    within_occurrence=None, text_color="#000000"):
+        """Give the table holding `needle_in_table` the caption `text`, the
+        whole of it, in the font its title had.
+
+        The needle may be in the caption or in any cell; a cell's text is the
+        safer one, as the title may stand in the body too. A table with no
+        caption gets one shaped like the document's first."""
+        pos = self._locate(needle_in_table, occurrence, within, within_occurrence)
+        try:
+            a, b, _ = self._table(pos)
+        except HwpxError:
+            raise HwpxError(f"{needle_in_table!r} is not inside a table") from None
+        tbl = self.section[a:b]
+        old = self._caption_of(tbl)
+        new = self._with_caption(tbl, text, tbl[old[0]:old[1]] if old else None, text_color)
+        self.section = self.section[:a] + new + self.section[b:]
+        self._touch(a)
+        return self
+
     def insert_table_after(self, needle, rows, occurrence=None, like=None, like_occurrence=None,
-                           within=None, within_occurrence=None, **kw):
+                           within=None, within_occurrence=None, caption=None, **kw):
         """Put a new table right after the body-level block holding `needle`.
 
         `rows` is a list of lists of strings, as hwpx-build's table() takes it;
@@ -1255,18 +1381,29 @@ class Hwpx:
         its caption) whose look the new one takes — fonts, cell paragraphs,
         borders and shading, read from its head row and a body row. Without
         it the look is hwpx-build's (함초롬바탕 or whatever the header's first
-        font is), which beside a form's own tables is a different font.
+        first font is), which beside a form's own tables is a different font.
+
+        `caption` is the new table's title, as a real table caption
+        (hp:caption) in the shape of `like`'s — or, without one there, of the
+        first caption in the document. Not a paragraph above the table: the
+        form's titles are captions, and one that is not looks the same until
+        the table moves.
         """
         text_color = kw.pop("text_color", "#000000")
-        _, b = self._block_span(self._locate(needle, occurrence, within, within_occurrence))
-        look = None
+        _, b = self._block_with_gap(self._locate(needle, occurrence, within, within_occurrence))
+        look = sample = None
         if like is not None:
             la, lb, _ = self._table(self._locate(like, like_occurrence))
-            look = self._look_of(self.section[la:lb])
+            model = self.section[la:lb]
+            look, cap = self._look_of(model), self._caption_of(model)
+            sample = model[cap[0]:cap[1]] if cap else None
         para, tbl = self._new_tbl(rows, **kw)
+        new = tbl
         if look:
-            para = para.replace(
-                tbl, self._fit_rows(self._wear(tbl, look, kw.get("header", True), text_color)), 1)
+            new = self._fit_rows(self._wear(tbl, look, kw.get("header", True), text_color))
+        if caption is not None:
+            new = self._with_caption(new, caption, sample, text_color)
+        para = para.replace(tbl, new, 1)
         self.section = self.section[:b] + para + self.section[b:]
         return self
 
@@ -1527,14 +1664,18 @@ class Hwpx:
         return f'<hp:run charPrIDRef="{char_pr}">{pic}</hp:run>'   # rule 4: in a run
 
     def insert_image_after(self, needle, png, width_mm=120, para_pr=None,
-                           style_id=None, char_pr=None, occurrence=0):
+                           style_id=None, char_pr=None, occurrence=0, after_block=False):
         """Put a PNG in a new paragraph after the one holding `needle`.
 
-        Inside a table cell the paragraph goes into that cell. Its paragraph,
+        Inside a table cell the paragraph goes into that cell;
+        `after_block=True` puts it after the whole table instead, and a needle
+        in a caption needs that. Its paragraph,
         style and character properties are the anchor paragraph's unless given
         — pass the paraPr of a centred paragraph to centre the picture. The
         image file and its manifest entry are written by save().
         """
+        pos = self._find(needle, occurrence)
+        _, end = self._after(pos, needle, after_block)
         a, b = self._para_span(self._find(needle, occurrence))
         anchor = self.section[a:b]
         m = re.match(r'<hp:p\b[^>]*paraPrIDRef="(\d+)"[^>]*styleIDRef="(\d+)"', anchor)
@@ -1542,7 +1683,8 @@ class Hwpx:
         pp = para_pr or (m.group(1) if m else "0")
         sid = style_id or (m.group(2) if m else "0")
         run = self._pic_run(png, width_mm, char_pr or (cp.group(1) if cp else "0"))
-        self.section = self.section[:b] + _PARA.format(pp=pp, sid=sid, body=run) + self.section[b:]
+        self.section = (self.section[:end] + _PARA.format(pp=pp, sid=sid, body=run)
+                        + self.section[end:])
         return self
 
     def fill_cell_image(self, label, png, col=1, width_mm=None, occurrence=0,
@@ -1788,6 +1930,12 @@ class Hwpx:
         # the one that counts: this key used to be the line above alone, and
         # answered 0 for a report whose 16 목차 lines all said page 0 (#31).
         bodies = [section, *others.values()]
+        # One table's title inside another's caption: every other check passed
+        # it, and it showed only on the page (#32).
+        caps = [_captions(b) for b in bodies]
+        r["captions"] = {"count": sum(c["count"] for c in caps),
+                         "multi_paragraph": [m for c in caps for m in c["multi_paragraph"]],
+                         "two_titles": [m for c in caps for m in c["two_titles"]]}
         r["build_sentinels_left"] = sum(len(re.findall(r'="@@\w+@@"', b)) for b in bodies)
         found, toc = [], {"lines": 0, "zero": 0, "blank": 0}
         for b in bodies:
