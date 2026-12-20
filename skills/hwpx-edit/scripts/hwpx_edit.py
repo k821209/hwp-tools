@@ -1130,7 +1130,8 @@ class Hwpx:
                     "n": len(cells)}
         looks = [sample(r) for r in rows]
         rest = looks[1:] or looks
-        return {"head": looks[0], "body": max(rest, key=lambda x: x["n"]),
+        body = max(rest, key=lambda x: x["n"])
+        return {"head": looks[0], "body": body, "body_is_last": body is looks[-1],
                 "last": looks[-1], "tbl_bf": re.search(r'borderFillIDRef="(\d+)"',
                                                        tbl[:tbl.index(">")]).group(1)}
 
@@ -1216,6 +1217,11 @@ class Hwpx:
             edge = sample["bf"]
             if r == len(spans) - 1 and not (header and r == 0):
                 edge = tuple(self._with_bottom(b, look["last"]["bf"][0]) for b in edge)
+            elif look["body_is_last"] and not (header and r == 0):
+                # The sample row closes its table, so its bottom is the heavy
+                # rule of the table's edge, and every row came out ruled like a
+                # last one. Between rows goes the line under the head row.
+                edge = tuple(self._with_bottom(b, look["head"]["bf"][0]) for b in edge)
             new, c0 = [], 0
             for c, (x, y) in enumerate(cells):
                 new.append(row[c0:x] + dress(row[x:y], sample, edge, c, len(cells)))
@@ -1306,6 +1312,16 @@ class Hwpx:
         return re.sub(r'(<hp:sz width="\d+" widthRelTo="\w+" height=")\d+',
                       r"\g<1>%d" % total, tbl, count=1)
 
+    def _body_height(self):
+        """Height of the page's text area in HWPUNIT, from the first secPr."""
+        page = re.search(r"<hp:pagePr\b[^>]*>", self.section)
+        marg = re.search(r"<hp:margin\b[^>]*/>", self.section[page.start():]) if page else None
+        if not marg:
+            return 60000                         # about A4 with ordinary margins
+        m = dict(re.findall(r'\b(top|bottom|header|footer)="(\d+)"', marg.group(0)))
+        h = int(re.search(r'\bheight="(\d+)"', page.group(0)).group(1))
+        return h - sum(int(v) for v in m.values())
+
     @staticmethod
     def _caption_of(tbl):
         """(start, end) of the table's own caption in `tbl`, or None."""
@@ -1369,7 +1385,8 @@ class Hwpx:
         return self
 
     def insert_table_after(self, needle, rows, occurrence=None, like=None, like_occurrence=None,
-                           within=None, within_occurrence=None, caption=None, **kw):
+                           within=None, within_occurrence=None, caption=None, inline=None,
+                           **kw):
         """Put a new table right after the body-level block holding `needle`.
 
         `rows` is a list of lists of strings, as hwpx-build's table() takes it;
@@ -1388,7 +1405,15 @@ class Hwpx:
         first caption in the document. Not a paragraph above the table: the
         form's titles are captions, and one that is not looks the same until
         the table moves.
+
+        `inline` is 글자처럼 취급. An anchored table that does not fit at the
+        foot of a page moves to the next, and the text AFTER it fills the space
+        and prints ahead of it; an inline one keeps its place, but is never
+        split. By default the table is what `like`'s is, unless it is taller
+        than half a page, and anchored without `like`.
         """
+        if inline not in (None, True, False):
+            raise HwpxError("inline is True, False or None")
         text_color = kw.pop("text_color", "#000000")
         _, b = self._block_with_gap(self._locate(needle, occurrence, within, within_occurrence))
         look = sample = None
@@ -1403,6 +1428,16 @@ class Hwpx:
             new = self._fit_rows(self._wear(tbl, look, kw.get("header", True), text_color))
         if caption is not None:
             new = self._with_caption(new, caption, sample, text_color)
+        if inline is None and like is not None:
+            pos = re.search(r"<hp:pos\b[^>]*/>", model)
+            tall = int(re.search(r'<hp:sz [^>]*\bheight="(\d+)"', new).group(1))
+            inline = bool(pos and 'treatAsChar="1"' in pos.group(0)
+                          and tall <= self._body_height() / 2)
+        if inline:
+            # The paragraph's space-after counts under an inline table, so the
+            # outer margin goes back to the 1 mm hwpx-build gives one.
+            new = new.replace('treatAsChar="0"', 'treatAsChar="1"', 1)
+            new = re.sub(r'(<hp:outMargin\b[^>]*\bbottom=")\d+', r"\g<1>283", new, count=1)
         para = para.replace(tbl, new, 1)
         self.section = self.section[:b] + para + self.section[b:]
         return self

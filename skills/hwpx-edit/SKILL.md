@@ -277,6 +277,11 @@ doc.insert_table_after("1.1. 교과목 기본 정보", rows)  # a table where th
   line, and the new caption printed over the old table's bottom rule. Use
   `set_caption()`, not a regex over "[표…]": the same text
   can stand in the body or the 목차.
+- **A new table sits the way `like`'s does** (글자처럼 취급 or anchored). An
+  anchored table with no room at the foot of a page moves to the next one and
+  the text after it prints ahead of it: a "※" note about the table above came
+  between the two. An inline table keeps its place but never splits, so one
+  taller than half a page is anchored anyway; `inline=True/False` decides it.
 - `verify()["captions"]` lists captions of several paragraphs, and as
   `two_titles` those holding two tables' titles — that accident. Several
   paragraphs alone may be meant (a form keeps its "* / **" notes in one).
@@ -321,7 +326,9 @@ with the text around them unchanged.
 
 Seen there the same day: a second table inserted under a replaced one with its
 own caption in the form's font, 3 mm clear of the table above, and a body
-paragraph put after it with `after_block=True`.
+paragraph put after it with `after_block=True`; and two tables inserted
+`like=` an inline one, in order across a page break, the notes after them
+still after them.
 
 Seen in the Android Hancom viewer by a person (2026-12-17), on the AI-X
 report form: two instruction boxes deleted, an inline captioned table and an
