@@ -38,6 +38,7 @@ doc.fill_cell("소명 내용", ["○ 첫째 항목", "○ 둘째 항목"])      
 doc.delete_block("긴 서술형")                                    # the box the form says to remove
 doc.replace_table("[표Ⅰ-2]", [["단계", "교과목"], ["기초", "…"]]) # an example table → yours
 doc.insert_image_after("결과 요약", "fig1.png", width_mm=150)   # BinData + manifest handled
+doc.form_placeholders()           # OO, (예시), 【작성방법】, 목차 pages still 0 …
 doc.strip_linesegarray()          # required, and last
 doc.save("report_revised.hwpx")
 Hwpx.verify("report_revised.hwpx", expect_memos=1)

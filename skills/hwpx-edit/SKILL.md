@@ -86,6 +86,8 @@ doc.fill_cell_image("첨부 그림", "fig2.png", col=1)             # an empty c
 doc.delete_block("긴 서술형")                    # a form's 【작성방법】 box, table and all
 doc.replace_table("[표Ⅰ-2]", [["단계", "교과목"], ["기초", "…"]])  # any shape; caption kept
 doc.replace_text("(예시)", "", within="[표Ⅰ-2]")   # text inside one run, that caption only
+doc.form_placeholders()                          # what the form still leaves to fill
+doc.set_toc_pages([1, 1, 2, 4])                  # 목차 pages, as read in Hangul
 doc.add_memo("3,500천원", "집계표의 합계와 맞지 않습니다.", author="reviewer")
 
 doc.strip_linesegarray()               # REQUIRED, last
@@ -251,9 +253,47 @@ doc.insert_table_after("1.1. 교과목 기본 정보", rows)  # a table where th
   is `"(예시)"`, not `" (예시)"`.)
 - `verify()` guards these: `controls_outside_run` (a table or picture whose
   nearest `hp:run`/`hp:p` above it is a paragraph, read from the XML tree) and
-  `placeholders_left` (a builder value such as the gap under a table,
+  `build_sentinels_left` (a builder value such as the gap under a table,
   `bottom="@@GAP@@"`, that reached the file unfilled — the first version of
   these tools wrote exactly that, and every other check passed).
+
+### What the form still leaves to fill
+
+Run `doc.form_placeholders()` first, as the work list, and read
+`verify()["placeholders_left"]` last. A report went out four times with page
+`0` on all 16 of its 목차 lines while that key said 0: it only counted the
+builder's own sentinels (#31).
+
+```python
+for p in doc.form_placeholders(extra=["과목명"]):   # words this form uses as samples
+    print(p["kind"], p["text"], p["runs"], p["where"])
+doc.replace_text("OO", "자연과학", within="대학장 귀하", color="#000000")
+doc.toc_page_slots()                    # [{"title": "Ⅰ. 총괄 개요 …", "page": "0"}, …]
+doc.set_toc_pages({"Ⅰ. 총괄 개요": 1, "Ⅱ.": 4})     # or a list, one per line
+doc.clear_toc_pages()                   # keep the dots, blank the numbers
+```
+
+- Kinds: `blank_name` (OO, ○○, "O  O  O", 202X), `blank_date`
+  ("2026년   월   일"), `example` ((예시), <예시: …>),
+  `tentative` (가칭), `choose_one` (OO학부(과)), `instruction` (【작성방법】,
+  "제출 전 삭제"), `toc_page` (a page still 0), and your `extra` (found even
+  spaced out, "교 과 목 명").
+- **A finding is for a person to judge, and 0 is not "nothing left".** "가칭"
+  may be meant. Blank cells, sample words in ordinary text and rows marked
+  only by colour are not looked for; `verify()["placeholders_not_assessed"]`
+  says so in the output. Tell the user what is left rather than deleting it.
+- **목차 page numbers are plain text, not a field** — opening the file in
+  Hangul does not fill them in. Nothing here can lay out pages, so never
+  invent them: ask for the numbers as read in Hangul, or `clear_toc_pages()`
+  and say they are blank. `verify()["toc_pages"]` counts lines, zeros, blanks.
+- A form's "OO" is often a blue run of its own. `within=` picks it
+  ("OO대학장" spans two runs and cannot be one needle), and `color=` stops the
+  real name coming out in the sample's blue.
+
+Seen in the Android Hancom viewer by a person (2026-12-20), on the AI-X form:
+목차 numbers set (right-aligned at the end of the dots, one and two digits),
+others blanked with the dots kept, and "OO"/"○○" replaced in another colour
+with the text around them unchanged.
 
 Seen in the Android Hancom viewer by a person (2026-12-17), on the AI-X
 report form: two instruction boxes deleted, an inline captioned table and an

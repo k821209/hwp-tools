@@ -132,6 +132,88 @@ class HwpxError(RuntimeError):
     pass
 
 
+#: What a form leaves for its filler to overwrite, by kind. Read off the forms
+#: on hand: 112 files, "OO학부(과)", "○○○○장 귀하", "202X. XX. XX.", "(예시)",
+#: "(표준안 예시)", "<예시: 사업자 등록증>", "가칭", "【작성방법】", "제출 전 삭제".
+#: One ○ is a bullet, so a circle counts only when doubled.
+FORM_PLACEHOLDERS = {
+    "blank_name": r"(?<![A-Za-z0-9])(?:O{2,}|X{2,})(?![A-Za-z0-9])|20(?:\dX|XX)(?![A-Za-z0-9])"
+                  r"|[○〇◯]{2,}"
+                  # spaced out, "O  O  O" for a name: three, as "O X" is a choice
+                  r"|(?<![A-Za-z0-9])[OＯ](?:\s+[OＯ]){2,}(?![A-Za-z0-9])|[○〇◯](?:\s+[○〇◯]){2,}",
+    # "2026년     월     일"; "년 월 일" with single spaces is a column heading
+    "blank_date": r"(?:20\d{0,2}\s*)?년\s{2,}월\s{2,}일",
+    "example": r"[(（<〈\[][^()（）<>〈〉\[\]\n]{0,8}예시\s*[)）>〉\]:]|^\s*예시\s*[):]",
+    "tentative": r"가칭",
+    # only with a name in front ("OO학부(과)"): official prose says "학과(부)
+    # 사정에 따라" and means it
+    "choose_one": r"(?<=[가-힣A-Z○〇◯])학(?:부\s*\(과\)|과\s*\(부\))",
+    "instruction": r"【작성[^】\n]*】|\[작성\s*(?:방법|요령)\]|삭제\s*후\s*제출|제출\s*(?:전|시)[^.\n]{0,20}삭제",
+}
+
+#: What form_placeholders() and verify() do not look for, said in their output:
+#: a count of 0 must not read as "nothing is left to fill".
+NOT_ASSESSED = [
+    "blank cells and blank lines",
+    "example words a form writes as ordinary text (\"과목명\") — pass them as extra=",
+    "example rows marked only by their colour",
+    "whether the 목차 page numbers are the right ones (nothing here lays out pages)",
+]
+
+
+def _para_runs(section: str):
+    """Each hp:p of the section in order, as the list of its own runs' text.
+
+    From the tree: text in a nested paragraph (a cell, a caption, a text box)
+    belongs to that paragraph, and a memo's body to none. None if the section
+    does not parse."""
+    try:
+        root = ET.fromstring(section.encode())
+    except ET.ParseError:
+        return None
+    hp = "{http://www.hancom.co.kr/hwpml/2011/paragraph}"
+    memo = {id(p) for f in root.iter(hp + "fieldBegin") for p in f.iter(hp + "p")}
+    between = {hp + "tab": "\t", hp + "lineBreak": "\n", hp + "nbSpace": " ", hp + "fwSpace": " "}
+    out = []
+    for p in root.iter(hp + "p"):
+        if id(p) in memo:
+            continue
+        runs = []
+        for r in p.findall(hp + "run"):
+            t = ""
+            for el in r.findall(hp + "t"):
+                t += el.text or ""
+                for c in el:
+                    t += between.get(c.tag, "") + (c.tail or "")
+            runs.append(t)
+        out.append(runs)
+    return out
+
+
+def _form_placeholders(section: str, extra=()):
+    paras = _para_runs(section)
+    if paras is None:
+        return None
+    pats = dict(FORM_PLACEHOLDERS)
+    if extra:
+        # spaces inside a word do not hide it: a cover says "( 교 과 목 명 )"
+        pats["extra"] = "|".join(r"\s*".join(re.escape(c) for c in x if not c.isspace())
+                                 for x in extra if x.strip())
+    out = []
+    for runs in paras:
+        text = "".join(runs)
+        for kind, pat in pats.items():
+            for m in re.finditer(pat, text):
+                at, across = 0, []
+                for r in runs:
+                    if at < m.end() and at + len(r) > m.start():
+                        across.append(r)
+                    at += len(r)
+                out.append({"kind": kind, "text": m.group(0).strip(), "runs": across,
+                            "where": " ".join(text.split())[:60]})
+    return out
+
+
 def _append_id(header_part: str, kind: str, pending=()) -> int:
     """The id a new `kind` entry must carry: its list's first id plus its
     position. Hangul looks entries up by position (a paraPr given id 60 at
@@ -460,10 +542,14 @@ class Hwpx:
                             f"no occurrence {occurrence}")
         return hits[occurrence]
 
-    def replace_text(self, needle, new, occurrence=None, within=None, within_occurrence=None):
+    def replace_text(self, needle, new, occurrence=None, within=None, within_occurrence=None,
+                     color=None):
         """Replace `needle` with `new` inside the one run that holds it.
 
-        The run keeps its look. For a form's own words — "(예시)" in a table
+        The run keeps its look, its colour too: a form's "OO" is often a blue
+        run of its own, and "자연과학" put in its place is blue as well.
+        `color="#000000"` puts the new text in that colour (the run is split
+        when the needle is only part of it). For a form's own words — "(예시)" in a table
         caption, "OO학부(과)" on the cover. `new=""` removes the needle. A
         needle that straddles two runs raises; runs_in() shows the boundary.
 
@@ -480,9 +566,127 @@ class Hwpx:
         te = self.section.find("</hp:t>", pos)
         if self.section.rfind("</hp:t>", 0, pos) > ts or pos + len(xn) > te:
             raise HwpxError(f"{needle!r} is not inside one run's text; see runs_in()")
-        self.section = self.section[:pos] + _esc(new) + self.section[pos + len(xn):]
+        end = pos + len(xn)
+        if color and new:
+            rs = self.section.rfind("<hp:run ", 0, pos)
+            tag = self.section[rs:self.section.index(">", rs) + 1]
+            cp = re.search(r'charPrIDRef="(\d+)"', tag).group(1)
+            if (self._charpr_color(cp) or "").upper() != color.upper():
+                # Cut the run at the needle: the text before and after keeps
+                # its own charPr, and a half left with no text is dropped.
+                before = self.section[rs:pos] + "</hp:t></hp:run>"
+                after = tag + "<hp:t>" + self.section[end:]
+                if re.fullmatch(r"<hp:run [^>]*><hp:t></hp:t></hp:run>", before):
+                    before = ""
+                after = re.sub(r"^<hp:run [^>]*><hp:t></hp:t></hp:run>", "", after)
+                mid = _RUN.format(cp=self.clone_charpr(cp, color), t=_esc(new))
+                self.section = self.section[:rs] + before + mid + after
+                self._touch(rs + len(before) + 1)
+                return self
+        self.section = self.section[:pos] + _esc(new) + self.section[end:]
         self._touch(pos)
         return self
+
+    # ------------------------------------------- what a form leaves to fill
+
+    def form_placeholders(self, extra=()):
+        """What this form still holds for its filler to overwrite.
+
+        A list of {"kind", "text", "where", "runs"}: kind is a key of
+        FORM_PLACEHOLDERS ("blank_name" OO/○○/202X, "blank_date"
+        2026년   월   일, "example" (예시),
+        "tentative" 가칭, "choose_one" 학부(과), "instruction" 【작성방법】 and
+        "제출 전 삭제"), "extra" for the words you pass in `extra`, or
+        "toc_page" for a 목차 line whose page is still 0. `where` is the
+        paragraph's text. `runs` are the runs the text lies in — one, and
+        replace_text() can take it; two or more, and it cannot.
+
+        A finding is for a person to judge: "가칭" may be meant. An empty list
+        is not "nothing left" — see NOT_ASSESSED.
+        """
+        found = _form_placeholders(self.section, extra)
+        if found is None:
+            raise HwpxError("the section does not parse as XML")
+        return found + [{"kind": "toc_page", "text": s["page"], "runs": [s["page"]],
+                         "where": s["title"]}
+                        for s in self.toc_page_slots() if s["page"].strip("0") == "" and s["page"]]
+
+    def _toc_spans(self):
+        """(title, page, [(start, end) of each text stretch after the tab]).
+
+        A 목차 line is a paragraph whose last LEADER tab (the dots) has nothing
+        after it but a page number or nothing. The number is plain text, not a
+        field: Hangul does not fill it in on open."""
+        memos = [(m.start(), m.end()) for m in
+                 re.finditer(r"<hp:fieldBegin\b.*?</hp:fieldBegin>", self.section, re.S)]
+        last = {}
+        for m in re.finditer(r"<hp:tab\b[^>]*/>", self.section):
+            if re.search(r'\bleader="(?!0"|NONE")[^"]+"', m.group(0)) and \
+                    not any(x <= m.start() < y for x, y in memos):
+                last[self._para_span(m.start())] = m.end()
+        out = []
+        for (a, b), t in last.items():
+            tail = self.section[t:b]
+            if "<hp:p " in tail or "<hp:tab" in tail:
+                continue
+            parts = [(t, t + tail.index("</hp:t>"))]
+            parts += [(t + m.start(1), t + m.end(1))
+                      for m in re.finditer(r"<hp:t(?:\s[^>]*)?>(.*?)</hp:t>", tail, re.S)]
+            page = "".join(self.section[x:y] for x, y in parts).strip()
+            if not re.fullmatch(r"\d*|[ivxIVXⅰ-ⅿⅠ-Ⅿ]+", page):
+                continue
+            title = " ".join(_plain(self.section[a:t] + "</hp:t></hp:run></hp:p>").split())
+            out.append((title, page, parts))
+        return out
+
+    def toc_page_slots(self):
+        """The 목차 lines, in order: [{"title", "page"}], page "" when blank."""
+        return [{"title": t, "page": p} for t, p, _ in self._toc_spans()]
+
+    def set_toc_pages(self, pages):
+        """Write page numbers into the 목차 lines.
+
+        `pages` is a list, one per line in toc_page_slots() order (None leaves
+        a line as it is), or a dict from a line's title — the whole of it, or
+        a part only one line has — to its page. "" blanks a page. The numbers
+        are yours: nothing here lays out pages, so read them in Hangul.
+        """
+        spans = self._toc_spans()
+        if isinstance(pages, dict):
+            want = [None] * len(spans)
+            for key, page in pages.items():
+                k = " ".join(str(key).split())
+                hits = ([i for i, x in enumerate(spans) if x[0] == k]
+                        or [i for i, x in enumerate(spans) if k in x[0]])
+                if len(hits) != 1:
+                    raise HwpxError(f"{key!r} matches {len(hits)} 목차 lines, need one; they are:\n"
+                                    + "\n".join("  " + x[0] for x in spans))
+                if want[hits[0]] is not None:
+                    raise HwpxError(f"two keys name the 목차 line {spans[hits[0]][0]!r}")
+                want[hits[0]] = page
+        else:
+            want = list(pages)
+            if len(want) != len(spans):
+                raise HwpxError(f"{len(want)} pages for {len(spans)} 목차 lines")
+        for (title, old, parts), page in reversed(list(zip(spans, want))):
+            if page is None:
+                continue
+            page = str(page).strip()
+            # The number goes where the old one was (it may be a run of its
+            # own), with the space the form put before it.
+            at = next((i for i, (x, y) in enumerate(parts) if self.section[x:y].strip()), 0)
+            for i, (x, y) in reversed(list(enumerate(parts))):
+                was = self.section[x:y]
+                lead = was[:len(was) - len(was.lstrip())]
+                self.section = (self.section[:x] + (lead + page if i == at and page else "")
+                                + self.section[y:])
+            self._touch(parts[0][0])
+        return self
+
+    def clear_toc_pages(self):
+        """Blank every 목차 page number, leaving the dots: for a document whose
+        pages will be read in Hangul and typed there. Better than a wrong 0."""
+        return self.set_toc_pages([""] * len(self._toc_spans()))
 
     def insert_paragraph_after(self, needle, text, para_pr, style_id, char_pr,
                                color=None, occurrence=0):
@@ -1561,6 +1765,8 @@ class Hwpx:
             section = z.read(SECTION).decode("utf-8")
             header = z.read(HEADER).decode("utf-8")
             hpf = z.read(HPF).decode("utf-8") if HPF in names else ""
+            others = {n: z.read(n).decode("utf-8") for n in names
+                      if re.fullmatch(r"Contents/section\d+\.xml", n) and n != SECTION}
             try:
                 ET.fromstring(section.encode())
                 ET.fromstring(header.encode())
@@ -1578,7 +1784,29 @@ class Hwpx:
         # A value hwpx-build fills in only when it writes its own section
         # (the gap under a table). Copied out of the builder without that step
         # it reached the file as bottom="@@GAP@@" and passed every check here.
-        r["placeholders_left"] = len(re.findall(r'="@@\w+@@"', section))
+        # What a FORM leaves to fill is another matter, and for a filled form
+        # the one that counts: this key used to be the line above alone, and
+        # answered 0 for a report whose 16 목차 lines all said page 0 (#31).
+        bodies = [section, *others.values()]
+        r["build_sentinels_left"] = sum(len(re.findall(r'="@@\w+@@"', b)) for b in bodies)
+        found, toc = [], {"lines": 0, "zero": 0, "blank": 0}
+        for b in bodies:
+            probe = Hwpx.__new__(Hwpx)
+            probe.section = b
+            try:
+                found += probe.form_placeholders()
+            except HwpxError:
+                found = None
+                break
+            for slot in probe.toc_page_slots():
+                toc["lines"] += 1
+                toc["blank"] += slot["page"] == ""
+                toc["zero"] += slot["page"] != "" and slot["page"].strip("0") == ""
+        r["form_placeholders"] = found
+        r["toc_pages"] = toc if found is not None else None
+        r["placeholders_left"] = (None if found is None else
+                                  len(found) + r["build_sentinels_left"])
+        r["placeholders_not_assessed"] = list(NOT_ASSESSED)
         blocks = re.findall(r"<hh:charPr\b.*?</hh:charPr>", header, re.S)
         cnt = int(re.search(r'<hh:charProperties itemCnt="(\d+)">', header).group(1))
         ids = [re.match(r'<hh:charPr\b[^>]*?id="(\d+)"', b).group(1) for b in blocks]
