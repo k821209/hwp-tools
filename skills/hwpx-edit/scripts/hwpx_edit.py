@@ -142,7 +142,8 @@ FORM_PLACEHOLDERS = {
                   # spaced out, "O  O  O" for a name: three, as "O X" is a choice
                   r"|(?<![A-Za-z0-9])[OＯ](?:\s+[OＯ]){2,}(?![A-Za-z0-9])|[○〇◯](?:\s+[○〇◯]){2,}",
     # "2026년     월     일"; "년 월 일" with single spaces is a column heading
-    "blank_date": r"(?:20\d{0,2}\s*)?년\s{2,}월\s{2,}일",
+    # ("2026.   .   ." is the same date in dots)
+    "blank_date": r"(?:20\d{0,2}\s*)?년\s{2,}월\s{2,}일|20\d{0,2}\s*\.\s+\.\s+\.",
     "example": r"[(（<〈\[][^()（）<>〈〉\[\]\n]{0,8}예시\s*[)）>〉\]:]|^\s*예시\s*[):]",
     "tentative": r"가칭",
     # only with a name in front ("OO학부(과)"): official prose says "학과(부)

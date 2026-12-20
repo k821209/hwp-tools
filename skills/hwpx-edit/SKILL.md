@@ -309,7 +309,7 @@ doc.clear_toc_pages()                   # keep the dots, blank the numbers
 ```
 
 - Kinds: `blank_name` (OO, ○○, "O  O  O", 202X), `blank_date`
-  ("2026년   월   일"), `example` ((예시), <예시: …>),
+  ("2026년   월   일", "2026.   .   ."), `example` ((예시), <예시: …>),
   `tentative` (가칭), `choose_one` (OO학부(과)), `instruction` (【작성방법】,
   "제출 전 삭제"), `toc_page` (a page still 0), and your `extra` (found even
   spaced out, "교 과 목 명").
@@ -334,7 +334,8 @@ Seen there the same day: a second table inserted under a replaced one with its
 own caption in the form's font, 3 mm clear of the table above, and a body
 paragraph put after it with `after_block=True`; and two tables inserted
 `like=` an inline one, in order across a page break, the notes after them
-still after them.
+still after them; and a title in the paragraph above its table rewritten
+there, leaving one title.
 
 Seen in the Android Hancom viewer by a person (2026-12-17), on the AI-X
 report form: two instruction boxes deleted, an inline captioned table and an
