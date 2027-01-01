@@ -161,7 +161,8 @@ NOT_ASSESSED = [
     "a value written after a prefix in a cell (\"-(항목) \" with nothing after it)",
     "example words a form writes as ordinary text (\"과목명\") — pass them as extra=",
     "example rows marked only by their colour",
-    "whether the 목차 page numbers are the right ones (nothing here lays out pages)",
+    "whether the 목차 page numbers are the right ones — page_map() reads pages from a copy "
+    "Hangul saved; nothing here lays them out",
 ]
 
 
@@ -248,6 +249,10 @@ def _form_placeholders(section: str, extra=()):
                             "where": " ".join(text.split())[:60]})
     return out
 
+
+#: How much too tall _cell_need() can be: its estimate over the height Hangul
+#: recorded, at the 90th percentile of 1,809 cells (check/need_accuracy.py).
+OVERESTIMATE = 1.47
 
 #: Below this a letter cannot be read (5 pt). Forms give a blank cell a 1 pt
 #: shape to squeeze its row; text written there takes it (issue #35).
@@ -373,18 +378,22 @@ def _tables_in(block: str):
             if not any(x < a < y for x, y in boxes)]
 
 
-def _recorded_rows(tbl: str):
+def _recorded_rows(tbl: str, need=None):
     """(row heights, blank room at the foot of the last row) of a table Hangul
     laid out.
 
     hp:sz cannot be read for this: of a table running over a page Hangul
     writes there the part on its first page. A cell cut by a page starts its
-    lines over at the top, so each piece is added up."""
+    lines over at the top, so each piece is added up.
+
+    `need(cell)`, when given, answers for a cell whose paragraphs carry no
+    record (written here since Hangul saved it); the rows are then marked
+    estimated: (rows, foot, estimated)."""
     head = tbl[:tbl.index("<hp:tr>")]
     m = re.search(r'<hp:inMargin\b[^>]*\btop="(\d+)" bottom="(\d+)"', head)
     pad0 = int(m.group(1)) + int(m.group(2)) if m else 0
     trs = _top_spans(tbl, "<hp:tr>", "</hp:tr>")
-    rows, wide, foot = [0] * len(trs), [], 0
+    rows, wide, foot, estimated = [0] * len(trs), [], 0, False
     for k, (a, b) in enumerate(trs):
         for x, y in _top_spans(tbl[a:b], "<hp:tc ", "</hp:tc>"):
             tc = tbl[a:b][x:y]
@@ -400,17 +409,23 @@ def _recorded_rows(tbl: str):
                     if top is not None and v < top - 100:
                         whole, piece = whole + piece, 0
                     piece, top = max(piece, v + size), v
-            need = whole + piece + pad
+            paras = _top_spans(tc, "<hp:p ", "</hp:p>")
+            if need and any(not tc[p:q].endswith(_LINESEG_END) for p, q in paras):
+                cell_need, guessed = need(tc), True
+            else:
+                cell_need, guessed = whole + piece + pad, False
+            estimated = estimated or guessed
             if span == 1 and r < len(rows):
-                rows[r] = max(rows[r], h, need)
+                rows[r] = max(rows[r], h, cell_need)
             elif span > 1:
                 wide.append((span, r, h))
             if k == len(trs) - 1:
-                foot = max(foot, need)
+                foot = max(foot, cell_need)
     for span, r, h in sorted(wide):
         last = min(r + span, len(rows)) - 1
         rows[last] += max(0, h - sum(rows[r:r + span]))
-    return rows, max(0, rows[-1] - foot) if rows else 0
+    foot = max(0, rows[-1] - foot) if rows else 0
+    return (rows, foot, estimated) if need else (rows, foot)
 
 
 def _append_id(header_part: str, kind: str, pending=()) -> int:
@@ -785,6 +800,208 @@ class Hwpx:
         self.section = self.section[:pos] + _esc(new) + self.section[end:]
         self._touch(pos)
         return self
+
+    # ------------------------------------------------------------- pages
+
+    def _sections(self):
+        """[(name, xml)] of every section in order, section0 as edited here."""
+        with zipfile.ZipFile(self.src) as z:
+            names = sorted((n for n in z.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)),
+                           key=lambda n: int(re.search(r"\d+", n.rsplit("/", 1)[1]).group()))
+            return [(n, self.section if n == SECTION else z.read(n).decode("utf-8")) for n in names]
+
+    def page_map(self):
+        """Which page each paragraph is on, read from the line records Hangul
+        saved (#34). Nothing here lays out a page: a file Hangul did not save
+        last — built here, or edited here — has no records to read, and this
+        raises rather than answer.
+
+        Returns {"source": "linesegarray", "pages", "pages_between", "blocks",
+        "by_page", "unsure", "restarts"}. `blocks` holds each body paragraph
+        with text: {"section", "page", "number", "between", "text"} — `page`
+        counts sheets from 1, `number` is the page number printed on it (it
+        restarts where the file says so). Where the records do not settle a
+        page — a table running over pages whose last page cannot be told
+        from the next paragraph — `page` and `number` are None from there on,
+        `between` is [lowest, highest] and `unsure` says why. `pages` is None
+        then too. Never fill a 목차 from a None.
+        """
+        blocks, unsure, restarts, hidden = [], [], [], set()
+        lo = hi = 0
+        for k, (name, sec) in enumerate(self._sections()):
+            if sec.count("<hp:p ") != sec.count("<hp:linesegarray>"):
+                raise HwpxError(
+                    f"{name}: {sec.count('<hp:p ') - sec.count('<hp:linesegarray>')} of "
+                    f"{sec.count('<hp:p ')} paragraphs carry no line record — this file was not "
+                    "saved by Hangul after its last edit, so its pages cannot be read here. "
+                    "Open and save it in Hangul, then read the saved copy")
+            if re.search(r'<hp:colPr\b[^>]*\bcolCount="(?!1")\d+"', sec):
+                raise HwpxError(f"{name}: text in more than one column; pages are not read here")
+            box = _page_box(sec)
+            if not box:
+                raise HwpxError(f"{name}: no page size (hp:pagePr with hp:margin)")
+            H = box[0] - sum(box[1:])
+            start = re.search(r'<hp:startNum\b[^>]*>', sec)
+            lo, hi = lo + 1, hi + 1                  # a section starts a page
+            if k and start and 'pageStartsOn="BOTH"' not in start.group(0):
+                hi += 1
+                unsure.append({"text": name, "why": "the section starts on an odd or even "
+                               "page; whether a blank page is put before it is not read here",
+                               "between": [lo, hi]})
+            if start and re.search(r'\bpage="(\d+)"', start.group(0)).group(1) != "0":
+                restarts.append({"page": [lo, hi], "number": int(
+                    re.search(r'\bpage="(\d+)"', start.group(0)).group(1))})
+            spans = _top_spans(sec, "<hp:p ", "</hp:p>")
+            paras = [sec[a:b] for a, b in spans]
+            lines = [_lines(p) for p in paras]
+            brk = [' pageBreak="1"' in p[:p.index(">")] for p in paras]
+            end, c_lo, c_hi, moved = None, 0, 0, None
+            for i, p in enumerate(paras):
+                v = lines[i]
+                if end is not None:
+                    drop = bool(v) and v[0][0] < end - 100
+                    if moved and (brk[i] or (drop and v[0][0] < moved)):
+                        hi += 1
+                        unsure.append({"text": " ".join(_plain(paras[i - 1]).split())[:40] or name,
+                                       "why": "a table too tall for the room left on its page "
+                                       "moved to the next one; where the text after it went is "
+                                       "not in the records", "between": [lo, hi]})
+                    moved = None
+                    if brk[i]:
+                        lo, hi = lo + 1 + c_lo, hi + 1 + c_hi
+                    elif drop:
+                        lo, hi = lo + max(1, c_lo), hi + max(1, c_hi)
+                    else:
+                        lo, hi = lo + c_lo, hi + c_hi
+                c_lo = c_hi = 0
+                if "<hp:newNum " in p:
+                    for m in re.finditer(r'<hp:newNum\b[^>]*\bnum="(\d+)"[^>]*numType="PAGE"', p):
+                        restarts.append({"page": [lo, hi], "number": int(m.group(1))})
+                if re.search(r'<hp:pageHiding\b[^>]*hidePageNum="1"', p) and lo == hi:
+                    hidden.add(lo)
+                text = " ".join(_plain(p).split())
+                if text:
+                    blocks.append({"section": k, "between": [lo, hi], "text": text[:60]})
+                for q, r in zip(v, v[1:]):            # a paragraph running over a page
+                    if r[0] < q[0] - 100:
+                        lo, hi = lo + 1, hi + 1
+                for x, y in _tables_in(p):
+                    t = p[x:y]
+                    head = t[:t.index("<hp:tr>")]
+                    if 'treatAsChar="1"' in re.search(r"<hp:pos\b[^>]*>", head).group(0):
+                        continue                      # one letter: it cannot split
+                    h = int(re.search(r'<hp:sz\b[^>]*\bheight="(\d+)"', head).group(1))
+                    rows, foot = _recorded_rows(t)
+                    # Of a table running over a page Hangul keeps in hp:sz the
+                    # part on its first page; the rows hold all of it. A rest
+                    # inside the last row's blank foot is no page: the cut
+                    # fell below every line.
+                    rest = sum(rows) - h
+                    if rest <= max(300, foot):
+                        top = v[0][0] if v else 0
+                        if top + h > H + 300 and 'vertRelTo="PARA"' in head:
+                            moved = h
+                        continue
+                    nxt = i + 1 < len(paras) and not brk[i + 1] and lines[i + 1]
+                    if nxt:
+                        n_lo = n_hi = 1 + max(0, math.ceil((rest - lines[i + 1][0][0] - 50) / H))
+                    else:
+                        hdr = rows[0] if 'repeatHeader="1"' in head and re.search(
+                            r'<hp:tc\b[^>]*\bheader="1"', t[:t.index("</hp:tr>")]) else 0
+                        loss = max(rows) if 'pageBreak="TABLE"' in head else 3000
+                        n_lo = max(1, math.ceil((rest - 50) / H))
+                        n_hi = max(n_lo, math.ceil((rest + n_lo * (hdr + loss)) / H))
+                        if n_hi > n_lo:
+                            unsure.append({"text": text[:40] or "(a table)", "why":
+                                           f"a table runs {rest / MM:.0f} mm onto the next pages "
+                                           f"({H / MM:.0f} mm each) and nothing after it on the "
+                                           "same page says where it ended", "between": [lo + n_lo, lo + n_hi]})
+                    c_lo, c_hi = max(c_lo, n_lo), max(c_hi, n_hi)
+                if v:
+                    end = v[-1][0] + v[-1][1] + max(0, v[-1][2])
+            lo, hi = lo + c_lo, hi + c_hi
+        restarts.sort(key=lambda r: r["page"][0])
+
+        def number(b):
+            before = [r for r in restarts if r["page"][1] <= b[0]]
+            straddle = [r for r in restarts if r["page"][0] <= b[1] and r["page"][1] > b[0]]
+            if b[0] != b[1] or straddle:
+                return None
+            if not before:
+                return b[0]
+            r = before[-1]
+            return None if r["page"][0] != r["page"][1] else r["number"] + b[0] - r["page"][0]
+        for b in blocks:
+            b["page"] = b["between"][0] if b["between"][0] == b["between"][1] else None
+            b["number"] = number(b["between"])
+        by_page = []
+        for b in blocks:
+            if b["page"] is not None and (not by_page or by_page[-1]["page"] != b["page"]):
+                by_page.append({"page": b["page"], "number": b["number"],
+                                "hidden": b["page"] in hidden, "first": b["text"]})
+        return {"source": "linesegarray", "pages": lo if lo == hi else None,
+                "pages_between": [lo, hi], "blocks": blocks, "by_page": by_page,
+                "unsure": unsure, "restarts": restarts}
+
+    def _layout(self):
+        """Three things a page shows that no structural check does (#36),
+        each with the table's first words, its height and the room it has.
+        Heights are read from Hangul's line records where a cell has them and
+        estimated from letter counts where it does not (a cell written here):
+        `estimated` says which."""
+        hb = _builder()
+        out = {"pinned_past_page": [], "cannot_split": []}
+        for n, (ta, tb) in enumerate(self._tables(), 1):
+            here = self.section[:ta]
+            if here.rfind("<hp:tc ") > here.rfind("</hp:tc>"):
+                continue                          # a table in a cell flows with it
+            t = self.section[ta:tb]
+            head = t[:t.index("<hp:tr>")]
+            im = re.search(r'<hp:inMargin left="(\d+)" right="(\d+)" top="(\d+)" bottom="(\d+)"', head)
+            tmarg = tuple(int(x) for x in im.groups()) if im else (510, 510, 141, 141)
+            rows, _, guessed = _recorded_rows(t, lambda tc: self._cell_need(tc, tmarg, hb))
+            sz = int(re.search(r'<hp:sz\b[^>]*\bheight="(\d+)"', head).group(1))
+            height = max(sum(rows), sz)
+            # The estimate runs high: against 1,809 cells Hangul laid out it
+            # was right at the median and 1.47 times too tall at the 90th
+            # percentile. `low` takes that off the estimated cells.
+            low = height if not guessed else max(sz, sum(_recorded_rows(
+                t, lambda tc: self._cell_need(tc, tmarg, hb) / OVERESTIMATE)[0]))
+            pos = re.search(r"<hp:pos\b[^>]*>", head).group(0)
+            box = _page_box(self.section, self.section.rfind("<hp:secPr", 0, ta)
+                            if "<hp:secPr" in here else 0)
+            if not box:
+                continue
+            paper, top_m, bottom_m, head_m, foot_m = box
+            body = paper - top_m - bottom_m - head_m - foot_m
+            words = " ".join(_plain(t).split())[:40]
+            rel = re.search(r'vertRelTo="(\w+)"', pos).group(1)
+            if 'treatAsChar="1"' not in pos and rel in ("PAPER", "PAGE"):
+                off = int(re.search(r'vertOffset="(-?\d+)"', pos).group(1))
+                align = re.search(r'vertAlign="(\w+)"', pos).group(1)
+                area, start = (paper, 0) if rel == "PAPER" else (body, top_m + head_m)
+                top = start + (off if align == "TOP" else area - height - off if align == "BOTTOM"
+                               else (area - height) / 2 + off)
+                room = paper - bottom_m - foot_m - top
+                if height - room > 5 * MM:
+                    out["pinned_past_page"].append({
+                        "table": n, "text": words, "height_mm": round(height / MM, 1),
+                        "room_mm": round(room / MM, 1), "over_mm": round((height - room) / MM, 1),
+                        "estimated": guessed, "height_mm_low": round(low / MM, 1),
+                        "certain": low - room > 5 * MM,
+                        "why": f"placed on the {'paper' if rel == 'PAPER' else 'page'}, not in the "
+                               "text: it cannot move on to the next page, and what does not fit "
+                               "runs into the margin or off the sheet"})
+            elif 'treatAsChar="1"' in pos or 'pageBreak="NONE"' in head:
+                if height - body > 5 * MM:
+                    out["cannot_split"].append({
+                        "table": n, "text": words, "height_mm": round(height / MM, 1),
+                        "room_mm": round(body / MM, 1), "over_mm": round((height - body) / MM, 1),
+                        "estimated": guessed, "height_mm_low": round(low / MM, 1),
+                        "certain": low - body > 5 * MM,
+                        "why": "set to be treated as one letter" if 'treatAsChar="1"' in pos
+                               else "set not to split across pages"})
+        return out
 
     # ------------------------------------------- what a form leaves to fill
 
@@ -1610,6 +1827,47 @@ class Hwpx:
                       self.header + "".join(pend), re.S)
         return m.group(0) if m else None
 
+    def _cell_need(self, tc, tmarg, hb):
+        """Height a cell's text takes in the font and spacing it wears, with
+        its margins: an estimate from letter counts (hwpx_build), not a
+        layout. `tmarg` is the table's cell margins (l, r, t, b)."""
+        w = int(re.search(r'<hp:cellSz width="(\d+)"', tc).group(1))
+        l, r, t, bt = tmarg
+        if 'hasMargin="1"' in tc[:tc.index(">")]:
+            cm = re.search(r'<hp:cellMargin left="(\d+)" right="(\d+)" top="(\d+)" '
+                           r'bottom="(\d+)"', tc)
+            l, r, t, bt = (int(v) for v in cm.groups())
+        h, last_gap = 0.0, 0.0
+        for p in re.findall(r"<hp:p\b.*?</hp:p>", tc, re.S):
+            cpb = self._shape_block("charPr", re.search(r'charPrIDRef="(\d+)"', p).group(1)
+                                    if 'charPrIDRef="' in p else "0") or ""
+            ppb = self._shape_block("paraPr", re.search(r'paraPrIDRef="(\d+)"', p).group(1)) or ""
+            em = float(re.search(r'\bheight="(\d+)"', cpb).group(1)) if cpb else 1000.0
+            ls = re.search(r'<hh:lineSpacing type="(\w+)" value="(\d+)"', ppb)
+            kind, val = (ls.group(1), int(ls.group(2))) if ls else ("PERCENT", 160)
+            pitch = (em * val / 100.0 if kind == "PERCENT" else
+                     max(em, val) if kind == "AT_LEAST" else
+                     em + val if kind == "BETWEEN_LINES" else float(val))
+            mg = {}
+            for k, v in re.findall(r'<hc:(intent|left|right|prev|next) value="(-?\d+)"', ppb):
+                mg.setdefault(k, int(v))         # the hp:case branch comes first
+            cap = (w - l - r - mg.get("left", 0) - mg.get("right", 0)
+                   - max(0, -mg.get("intent", 0))) / em
+            # What takes room on the first line before the text: a
+            # positive first-line indent, and an automatic bullet or
+            # number — on the AI-X form a bullet glyph plus a 50% gap,
+            # 1.5 em, which wrapped "단계별 실습으로 보완한다" in a
+            # row sized for one line.
+            lead = max(0, mg.get("intent", 0)) / em
+            hd = re.search(r'<hh:heading type="(\w+)"', ppb)
+            if hd and hd.group(1) in ("BULLET", "NUMBER"):
+                lead += 1.5
+            text = "가" * int(lead) + " " * int(round((lead - int(lead)) * 2)) + _plain(p)
+            n = hb._cell_lines(text, cap, "<hh:bold/>" in cpb)
+            h += mg.get("prev", 0) + n * pitch + mg.get("next", 0)
+            last_gap = pitch - em + mg.get("next", 0)
+        return int(round(h - last_gap)) + t + bt
+
     def _fit_rows(self, tbl):
         """Row heights of a NEW table, from the text its cells now hold in the
         font and line spacing they now wear.
@@ -1637,42 +1895,7 @@ class Hwpx:
                 tc = row[x:y]
                 if 'rowSpan="1"' not in tc:
                     continue
-                w = int(re.search(r'<hp:cellSz width="(\d+)"', tc).group(1))
-                l, r, t, bt = tmarg
-                if 'hasMargin="1"' in tc[:tc.index(">")]:
-                    cm = re.search(r'<hp:cellMargin left="(\d+)" right="(\d+)" top="(\d+)" '
-                                   r'bottom="(\d+)"', tc)
-                    l, r, t, bt = (int(v) for v in cm.groups())
-                h, last_gap = 0.0, 0.0
-                for p in re.findall(r"<hp:p\b.*?</hp:p>", tc, re.S):
-                    cpb = self._shape_block("charPr", re.search(r'charPrIDRef="(\d+)"', p).group(1)
-                                            if 'charPrIDRef="' in p else "0") or ""
-                    ppb = self._shape_block("paraPr", re.search(r'paraPrIDRef="(\d+)"', p).group(1)) or ""
-                    em = float(re.search(r'\bheight="(\d+)"', cpb).group(1)) if cpb else 1000.0
-                    ls = re.search(r'<hh:lineSpacing type="(\w+)" value="(\d+)"', ppb)
-                    kind, val = (ls.group(1), int(ls.group(2))) if ls else ("PERCENT", 160)
-                    pitch = (em * val / 100.0 if kind == "PERCENT" else
-                             max(em, val) if kind == "AT_LEAST" else
-                             em + val if kind == "BETWEEN_LINES" else float(val))
-                    mg = {}
-                    for k, v in re.findall(r'<hc:(intent|left|right|prev|next) value="(-?\d+)"', ppb):
-                        mg.setdefault(k, int(v))         # the hp:case branch comes first
-                    cap = (w - l - r - mg.get("left", 0) - mg.get("right", 0)
-                           - max(0, -mg.get("intent", 0))) / em
-                    # What takes room on the first line before the text: a
-                    # positive first-line indent, and an automatic bullet or
-                    # number — on the AI-X form a bullet glyph plus a 50% gap,
-                    # 1.5 em, which wrapped "단계별 실습으로 보완한다" in a
-                    # row sized for one line.
-                    lead = max(0, mg.get("intent", 0)) / em
-                    hd = re.search(r'<hh:heading type="(\w+)"', ppb)
-                    if hd and hd.group(1) in ("BULLET", "NUMBER"):
-                        lead += 1.5
-                    text = "가" * int(lead) + " " * int(round((lead - int(lead)) * 2)) + _plain(p)
-                    n = hb._cell_lines(text, cap, "<hh:bold/>" in cpb)
-                    h += mg.get("prev", 0) + n * pitch + mg.get("next", 0)
-                    last_gap = pitch - em + mg.get("next", 0)
-                need = max(need, int(round(h - last_gap)) + t + bt)
+                need = max(need, self._cell_need(tc, tmarg, hb))
             cur = int(re.search(r'<hp:cellSz width="\d+" height="(\d+)"', row).group(1))
             hgt = max(cur, 2000, need)
             total += hgt
@@ -2481,6 +2704,26 @@ class Hwpx:
             r["blank_cells"] = sum(len(p._blank_cells(labels=False)) for p in probes)
         except HwpxError:
             r["blank_cells"] = None
+        # What the page would show and no structural check sees (#36):
+        # a table fixed to the paper that grew past it, a table that cannot
+        # split and is taller than a page.
+        try:
+            doc = Hwpx(path)
+            lay = {"pinned_past_page": [], "cannot_split": []}
+            for b in bodies:
+                doc.section = b
+                for k, v in doc._layout().items():
+                    lay[k] += v
+            r["layout"] = lay
+        except (HwpxError, ET.ParseError, AttributeError, ValueError):
+            r["layout"] = None
+        r["layout_not_assessed"] = [
+            "where pages break and what page a paragraph is on — page_map() reads that from "
+            "a file Hangul saved",
+            "text cut off inside a cell of fixed height",
+            "a picture or text box past the page",
+            "overruns of 5 mm or less (Hangul-saved forms have tables 1–3.5 mm taller than "
+            "their page body)"]
         r["restyled"] = None
         if against is not None:
             with zipfile.ZipFile(against) as z:

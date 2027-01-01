@@ -39,6 +39,7 @@ doc.delete_block("긴 서술형")                                    # the box t
 doc.replace_table("[표Ⅰ-2]", [["단계", "교과목"], ["기초", "…"]]) # an example table → yours
 doc.insert_image_after("결과 요약", "fig1.png", width_mm=150)   # BinData + manifest handled
 doc.form_placeholders()           # OO, (예시), 【작성방법】, 목차 pages still 0, blank cells …
+Hwpx("saved_in_hangul.hwpx").page_map()  # which page each paragraph is on, from Hangul's records
 doc.strip_linesegarray()          # required, and last
 doc.save("report_revised.hwpx")
 Hwpx.verify("report_revised.hwpx", expect_memos=1, against="report.hwpx")  # + 1 pt text, restyled
@@ -110,8 +111,11 @@ Also, under `hwpx-edit/`:
 **Nothing here can open or render a `.hwpx`.** LibreOffice cannot load the
 format (`soffice --convert-to pdf` → `source file could not be loaded`), so
 there is no automated way to confirm that a file you produced opens, that a
-colour looks right, or that a table did not overflow. `Hwpx.verify()` reports
-structure only and returns `opens_in_hangul: None` deliberately. Treat a
+colour looks right, or where a page breaks. `Hwpx.verify()` reports
+structure only and returns `opens_in_hangul: None` deliberately. Two things
+about pages can still be read: `verify()["layout"]` names a table fixed to the
+paper or unable to split that is taller than its page, and `page_map()` reads
+the pages of a file Hangul saved from the line positions Hangul left in it. Treat a
 structural pass as a structural pass, and have a person open the result in
 Hangul.
 

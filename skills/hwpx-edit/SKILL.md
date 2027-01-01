@@ -89,7 +89,8 @@ doc.insert_table_after("[표Ⅰ-2]", rows, like="[표Ⅰ-2]", caption="[표Ⅰ-3
 doc.replace_text("(예시)", "", within="[표Ⅰ-2]")   # text inside one run, that caption only
 doc.form_placeholders()                          # what the form still leaves to fill
 doc.cells("교과목명")                             # a table's cells: row, col, text, blank
-doc.set_toc_pages([1, 1, 2, 4])                  # 목차 pages, as read in Hangul
+doc.page_map()                                   # pages, from a copy Hangul saved
+doc.set_toc_pages([1, 1, 2, 4])                  # 목차 pages, as read in Hangul or page_map()
 doc.add_memo("3,500천원", "집계표의 합계와 맞지 않습니다.", author="reviewer")
 
 doc.strip_linesegarray()               # REQUIRED, last
@@ -358,9 +359,10 @@ doc.clear_toc_pages()                   # keep the dots, blank the numbers
   only by colour are not looked for; `verify()["placeholders_not_assessed"]`
   says so in the output. Tell the user what is left rather than deleting it.
 - **목차 page numbers are plain text, not a field** — opening the file in
-  Hangul does not fill them in. Nothing here can lay out pages, so never
-  invent them: ask for the numbers as read in Hangul, or `clear_toc_pages()`
-  and say they are blank. `verify()["toc_pages"]` counts lines, zeros, blanks.
+  Hangul does not fill them in. Nothing here lays out pages, so never invent
+  them: read them with `page_map()` from a copy Hangul saved (below), ask for
+  them as read in Hangul, or `clear_toc_pages()` and say they are blank.
+  `verify()["toc_pages"]` counts lines, zeros, blanks.
 - A form's "OO" is often a blue run of its own. `within=` picks it
   ("OO대학장" spans two runs and cannot be one needle), and `color=` stops the
   real name coming out in the sample's blue.
@@ -388,6 +390,45 @@ blank lines filled (automatic bullets kept), a header-only table filled, three
 coloured rows added and text appended in the original colour — the edit that
 used to leave a stale line cache — opened; a Gantt bar and a three-row task
 inserted mid-table, merges intact.
+
+## Pages
+
+A `.hwpx` says nothing about pages, but a file Hangul saved carries each
+line's place on its page (`hp:linesegarray`), and `doc.page_map()` reads the
+pages from that (#34):
+
+```python
+m = Hwpx("saved_in_hangul.hwpx").page_map()
+m["pages"]            # sheets; None when a stretch could not be settled
+m["by_page"]          # [{"page": 6, "number": 1, "hidden": False, "first": "Ⅰ. 총괄 개요 …"}, …]
+m["blocks"]           # each body paragraph with text: page, number, between, text
+m["unsure"]           # what could not be settled, and why
+```
+
+- **It raises on a file Hangul did not save last.** Every paragraph Hangul
+  saves carries a line record; one built or edited here does not, and a page
+  count read from part of them would be wrong without saying so. So the order
+  is: finish the edits, open and save in Hangul, read the pages from that
+  copy, write them into the 목차 (`set_toc_pages`), which touches only the 목차
+  lines.
+- `page` counts sheets from 1; `number` is what is printed, following each
+  `newNum` restart (the AI-X form restarts at sheet 6); `hidden` is a page
+  whose number is hidden.
+- **A table running over pages is the hard part.** Of such a table Hangul
+  keeps in `hp:sz` only the part on its first page; the rows hold the whole.
+  How many pages it took is read from where the next paragraph sits. When the
+  next paragraph starts a new page of its own, that cannot be read: `page`
+  and `number` are None from there on, `between` gives the lowest and highest,
+  and `unsure` says which table. Never write a 목차 from a None.
+- Checked against pages a person read: on the AI-X form the three tables
+  seen in the Android viewer on printed pages 2, 4 and 16 come out there —
+  counting only where the line positions fall back gives 15 for the last,
+  missing a table that runs over three pages. On the 224-page NICS roadmap,
+  every chapter in its typed 목차 comes out on its page up to the one table
+  whose end cannot be read (page 151, 244 mm of rest on a 246 mm page) and
+  is reported there.
+- Raises on text in several columns. A section starting on an odd or even
+  page adds an `unsure`.
 
 ## Pictures
 
@@ -482,6 +523,25 @@ Three more look at what a reader would see rather than at structure:
   are a form's device and are not counted. A text extract cannot see this:
   the letters are all there (#35).
 - `blank_cells` — the count of `form_placeholders()`'s `blank_cell`.
+- `layout` (#36) — two ways a table leaves the page, found without laying
+  anything out:
+  - `pinned_past_page`: a table placed on the paper or the page
+    (`vertRelTo="PAPER"`/`"PAGE"`, not in the text) that is taller than the
+    room below it. It cannot move on to the next page; what does not fit runs
+    into the margin or off the sheet. The syllabus form is one such table: as
+    filled, about 345–447 mm against 287 mm of room.
+  - `cannot_split`: a table treated as one letter (`treatAsChar="1"`) or set
+    not to split, taller than a page's text area.
+
+  Heights come from Hangul's line records where a cell has them and from a
+  letter-count estimate where it does not (a cell written here). That
+  estimate was exact at the median of 1,809 cells Hangul laid out and 1.47
+  times too tall at the 90th percentile, so an estimated finding carries
+  `height_mm_low` (estimated cells divided by 1.47) and `certain`: True when
+  even that does not fit. Overruns of 5 mm or less are not reported —
+  Hangul-saved forms have tables 1–3.5 mm taller than their page body.
+  `layout_not_assessed` lists what is not looked at: page breaks, text cut in
+  a fixed-height cell, pictures and text boxes.
 - `restyled` — with `against=` the file it was made from: paragraphs whose
   words are the same in both and whose look is not — paragraph shape and the
   sequence of character shapes, read as what they set (ids differ between the
