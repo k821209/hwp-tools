@@ -125,7 +125,13 @@ whose cell holds `label` and writes into the cell at column `col`.
   table's blank cells, else its cells, labels last: a row's first cell and
   bold text). `char_pr=` on `fill_cell`, `fill_table_row`, `add_table_row`,
   `insert_table_row_after` names one outright; `fill_empty_after` raises
-  instead of guessing, and takes `char_pr=` too.
+  instead of guessing, and takes `char_pr=` too. Seen in the Android Hancom
+  viewer by a person (2027-01-01): the blank syllabus form with all 85 blank
+  cells filled through `form_placeholders()`, the 51 that were 1 pt printed at
+  the size of the cells around them, and the squeezed rows grown to their
+  text with no row height set here. The same run shows what the blank-cell
+  list is not: a spacer cell beside a section title is in it ("1. 강좌 및
+  담당교수" → a cell to fill), and the empty rows under a header are not.
 - **A cell in more than one look is not rebuilt unless `restyle=True`.** A
   value line in 11 pt bold over the form's own "※ … 참고" note in 9 pt (three
   runs) came back as four paragraphs in 11 pt bold: the cell is rebuilt in its
