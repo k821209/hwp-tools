@@ -88,12 +88,13 @@ doc.replace_table("[표Ⅰ-2]", [["단계", "교과목"], ["기초", "…"]])  #
 doc.insert_table_after("[표Ⅰ-2]", rows, like="[표Ⅰ-2]", caption="[표Ⅰ-3] …")  # titled, same look
 doc.replace_text("(예시)", "", within="[표Ⅰ-2]")   # text inside one run, that caption only
 doc.form_placeholders()                          # what the form still leaves to fill
+doc.cells("교과목명")                             # a table's cells: row, col, text, blank
 doc.set_toc_pages([1, 1, 2, 4])                  # 목차 pages, as read in Hangul
 doc.add_memo("3,500천원", "집계표의 합계와 맞지 않습니다.", author="reviewer")
 
 doc.strip_linesegarray()               # REQUIRED, last
 doc.save("report_revised.hwpx")
-Hwpx.verify("report_revised.hwpx", expect_memos=1)
+Hwpx.verify("report_revised.hwpx", expect_memos=1, against="report.hwpx")
 ```
 
 An anchor must lie inside a single `<hp:t>`. Call `runs_in()` when a match
@@ -114,6 +115,23 @@ whose cell holds `label` and writes into the cell at column `col`.
   face carry over.
 - **A cell that already has text is refused** unless `overwrite=True`. A form
   is filled once; quietly replacing an answer is worse than failing.
+- **A blank cell in a 1 pt letter shape is written in a readable one.** Forms
+  squeeze a blank row with an empty paragraph in a 100-height (1 pt) charPr;
+  the syllabus form has 58 such cells and not one holds text. Text written
+  there came out 1 pt — 42 cells of a submission — and passed `verify()` and
+  `pdftotext` alike, since every letter was there (#35). A cell whose charPr is
+  under 5 pt now takes the charPr the row's other value cells use (else the
+  table's blank cells, else its cells, labels last: a row's first cell and
+  bold text). `char_pr=` on `fill_cell`, `fill_table_row`, `add_table_row`,
+  `insert_table_row_after` names one outright; `fill_empty_after` raises
+  instead of guessing, and takes `char_pr=` too.
+- **A cell in more than one look is not rebuilt unless `restyle=True`.** A
+  value line in 11 pt bold over the form's own "※ … 참고" note in 9 pt (three
+  runs) came back as four paragraphs in 11 pt bold: the cell is rebuilt in its
+  first paragraph's look, and not one letter changed, so no check saw it
+  (#37). Overwriting such a cell raises and lists its lines with their
+  shapes. Add to the value line with `append_run()` instead — the note stays
+  as it was — or pass `restyle=True` when one look is what you want.
 - Rows and cells are found by depth, not by regex: a cell can hold a table, so
   `<hp:tr>.*?</hp:tr>` finds the wrong boundary.
 
@@ -133,6 +151,15 @@ justified 11 pt 맑은 고딕 kept, borders and shading unchanged.
   values)` — one value per cell, or `{colAddr: text}`.
 
 Both refuse what already has text, and write nothing if anything is refused.
+
+### Which cells, at which address
+
+`doc.cells(needle_in_table)` — every table's with no needle — lists the cells
+as `{"table", "row", "col", "rowspan", "colspan", "text", "blank"}`. `row` and
+`col` are the cell's own address, what `fill_cell(col=)` and
+`fill_table_row(row_index)` take; `table` counts from 1 in document order,
+nested tables included. Reading a form's grid took a session three round trips
+of its own script before this (#38).
 
 ### A paragraph shape the form does not have
 
@@ -308,13 +335,26 @@ doc.set_toc_pages({"Ⅰ. 총괄 개요": 1, "Ⅱ.": 4})     # or a list, one per
 doc.clear_toc_pages()                   # keep the dots, blank the numbers
 ```
 
+- **Blank cells** (#38): `blank_cell` is an empty cell in a row that has text,
+  with the nearest text cell to its left (else right) as its `label` and the
+  `occurrence` that brings `fill_cell` to that row:
+  `doc.fill_cell(p["label"], text, col=p["col"], occurrence=p["occurrence"])`.
+  `label` is None when no single run holds the label's first line. Not every
+  blank is to be filled — a seal box or a spacer is one too — so
+  `verify()["blank_cells"]` counts them apart from `placeholders_left`, and
+  `form_placeholders(blank_cells=False)` leaves them out. On the syllabus form
+  all 85 reached the cell they name. On a code list of 2,500 blank cells with
+  codes for labels the listing takes a minute: a label in ASCII may also sit
+  in an attribute, where `fill_cell` would find it too, so it is counted in
+  the whole section.
 - Kinds: `blank_name` (OO, ○○, "O  O  O", 202X), `blank_date`
   ("2026년   월   일", "2026.   .   ."), `example` ((예시), <예시: …>),
   `tentative` (가칭), `choose_one` (OO학부(과)), `instruction` (【작성방법】,
   "제출 전 삭제"), `toc_page` (a page still 0), and your `extra` (found even
   spaced out, "교 과 목 명").
 - **A finding is for a person to judge, and 0 is not "nothing left".** "가칭"
-  may be meant. Blank cells, sample words in ordinary text and rows marked
+  may be meant. Blank lines, blank cells in a row with no text, a value due
+  after a prefix ("-(항목) "), sample words in ordinary text and rows marked
   only by colour are not looked for; `verify()["placeholders_not_assessed"]`
   says so in the output. Tell the user what is left rather than deleting it.
 - **목차 page numbers are plain text, not a field** — opening the file in
@@ -432,7 +472,23 @@ borderFill, charPr and paraPr the body refers to is in the header
 (`unresolved_refs`), that every table's merges cover its grid (`table_grid`),
 that each header list's ids follow their order (`header_id_order`), and that
 paraPr margins are doubled in `hp:default` (`parapr_branch_mismatch`) — the last
-three None when hwpx-build is not beside this skill. Diff the
+three None when hwpx-build is not beside this skill.
+
+Three more look at what a reader would see rather than at structure:
+
+- `hairline_text` — text in a letter shape under 5 pt, as
+  `[{"where": "표1 행4 열12", "height": 100, "text": …}]` (table counted from
+  1, row and column as `cells()` gives them). Blank paragraphs in such a shape
+  are a form's device and are not counted. A text extract cannot see this:
+  the letters are all there (#35).
+- `blank_cells` — the count of `form_placeholders()`'s `blank_cell`.
+- `restyled` — with `against=` the file it was made from: paragraphs whose
+  words are the same in both and whose look is not — paragraph shape and the
+  sequence of character shapes, read as what they set (ids differ between the
+  two files), colour left out, so marking a run in colour is not reported.
+  Without `against` it is None, which means "not looked at" (#37).
+
+Diff the
 extracted text against a baseline too — `scripts/hwpx_text.py` renders body and
 tables, so `diff` shows exactly which lines moved.
 

@@ -23,6 +23,7 @@ Python 3.8+, standard library only.
 from __future__ import annotations
 
 import html
+import math
 import re
 import shutil
 import sys
@@ -155,7 +156,9 @@ FORM_PLACEHOLDERS = {
 #: What form_placeholders() and verify() do not look for, said in their output:
 #: a count of 0 must not read as "nothing is left to fill".
 NOT_ASSESSED = [
-    "blank cells and blank lines",
+    "blank lines (empty_after() lists them under a heading)",
+    "blank cells in a row with no text at all (a table whose only text is its header)",
+    "a value written after a prefix in a cell (\"-(항목) \" with nothing after it)",
     "example words a form writes as ordinary text (\"과목명\") — pass them as extra=",
     "example rows marked only by their colour",
     "whether the 목차 page numbers are the right ones (nothing here lays out pages)",
@@ -244,6 +247,170 @@ def _form_placeholders(section: str, extra=()):
                 out.append({"kind": kind, "text": m.group(0).strip(), "runs": across,
                             "where": " ".join(text.split())[:60]})
     return out
+
+
+#: Below this a letter cannot be read (5 pt). Forms give a blank cell a 1 pt
+#: shape to squeeze its row; text written there takes it (issue #35).
+HAIRLINE = 500
+
+_HP = "{http://www.hancom.co.kr/hwpml/2011/paragraph}"
+
+
+def _charpr_heights(header: str) -> dict:
+    """{charPr id: letter height}, 1000 = 10 pt."""
+    out = {}
+    for tag in re.findall(r"<hh:charPr\b[^>]*>", header):
+        i, h = re.search(r'\bid="(\d+)"', tag), re.search(r'\bheight="(\d+)"', tag)
+        if i and h:
+            out[i.group(1)] = int(h.group(1))
+    return out
+
+
+def _hairline_text(section: str, header: str):
+    """Text too small to read, as [{"where", "height", "text"}]; None if the
+    section does not parse. Blanks do not count: there it is the form's device."""
+    try:
+        root = ET.fromstring(section.encode())
+    except ET.ParseError:
+        return None
+    small = {i for i, h in _charpr_heights(header).items() if h < HAIRLINE}
+    if not small:
+        return []
+    size = _charpr_heights(header)
+    parent = {c: p for p in root.iter() for c in p}
+    nth = {t: n for n, t in enumerate(root.iter(_HP + "tbl"), 1)}
+    memo = {r for f in root.iter(_HP + "fieldBegin") for r in f.iter(_HP + "run")}
+    out, last = [], None
+    for run in root.iter(_HP + "run"):
+        if run.get("charPrIDRef") not in small or run in memo:
+            continue
+        text = " ".join("".join("".join(t.itertext()) for t in run.findall(_HP + "t")).split())
+        if not re.search(r"\w", text):
+            continue
+        up, para = parent.get(run), parent.get(run)
+        while up is not None and up.tag != _HP + "tc":
+            up = parent.get(up)
+        if up is None:
+            where = "본문"
+        else:
+            at, tbl = up.find(_HP + "cellAddr"), parent[up]
+            while tbl.tag != _HP + "tbl":
+                tbl = parent[tbl]
+            where = f"표{nth[tbl]} 행{at.get('rowAddr')} 열{at.get('colAddr')}"
+        if last is para:                       # one paragraph cut into runs
+            out[-1]["text"] = (out[-1]["text"] + " " + text)[:60]
+        else:
+            out.append({"where": where, "height": size[run.get("charPrIDRef")], "text": text[:60]})
+        last = para
+    return out
+
+
+def _looks(section: str, header: str):
+    """{paragraph text: set of looks}, a look being the paragraph's shape and
+    its text runs' character shapes, each read as what it sets — ids differ
+    between two files — with the colour left out (a mark, not the form's
+    look) and neighbours of the same shape taken as one. None if the section
+    does not parse."""
+    try:
+        root = ET.fromstring(section.encode())
+    except ET.ParseError:
+        return None
+    def norm(kind):
+        out = {}
+        for m in re.finditer(r"<hh:%s\b.*?</hh:%s>" % (kind, kind), header, re.S):
+            i = re.search(r'\bid="(\d+)"', m.group(0)).group(1)
+            out[i] = re.sub(r'\s(?:id|textColor)="[^"]*"', "", m.group(0))
+        return out
+    cps, pps = norm("charPr"), norm("paraPr")
+    memo = {id(p) for f in root.iter(_HP + "fieldBegin") for p in f.iter(_HP + "p")}
+    out = {}
+    for p in root.iter(_HP + "p"):
+        if id(p) in memo:
+            continue
+        text, seq = "", []
+        for r in p.findall(_HP + "run"):
+            t = "".join("".join(x.itertext()) for x in r.findall(_HP + "t"))
+            text += t
+            if t.strip():
+                look = cps.get(r.get("charPrIDRef"), r.get("charPrIDRef"))
+                if not seq or seq[-1] != look:
+                    seq.append(look)
+        text = " ".join(text.split())
+        if text:
+            out.setdefault(text, set()).add((pps.get(p.get("paraPrIDRef")), tuple(seq)))
+    return out
+
+
+def _page_box(section: str, at: int = 0):
+    """(paper height, top, bottom, header, footer) of the page the first secPr
+    from `at` sets, in HWPUNIT; None without one. A "NARROWLY" page is the
+    paper turned on its side: its height is the width written there."""
+    page = re.search(r"<hp:pagePr\b[^>]*>", section[at:])
+    marg = re.search(r"<hp:margin\b[^>]*/>", section[at + page.start():]) if page else None
+    if not marg:
+        return None
+    side = "width" if 'landscape="NARROWLY"' in page.group(0) else "height"
+    m = dict(re.findall(r'\b(top|bottom|header|footer)="(\d+)"', marg.group(0)))
+    return (int(re.search(r'\b%s="(\d+)"' % side, page.group(0)).group(1)),
+            *(int(m.get(k, 0)) for k in ("top", "bottom", "header", "footer")))
+
+
+def _lines(para: str):
+    """[(top, height, gap below)] of a paragraph's own lines as Hangul laid
+    them out; [] when it carries no record. Its record is the LAST one in it:
+    tables and text boxes inside bring their own before it."""
+    if not para.endswith(_LINESEG_END):
+        return []
+    return [tuple(int(v) for v in m) for m in re.findall(
+        r'<hp:lineseg\b[^>]*?\bvertpos="(-?\d+)" vertsize="(\d+)"[^>]*?\bspacing="(-?\d+)"',
+        para[para.rindex("<hp:linesegarray>"):])]
+
+
+def _tables_in(block: str):
+    """The tables a body paragraph holds — not those inside its text boxes."""
+    boxes = _top_spans(block, "<hp:drawText ", "</hp:drawText>")
+    return [(a, b) for a, b in _top_spans(block, "<hp:tbl ", "</hp:tbl>")
+            if not any(x < a < y for x, y in boxes)]
+
+
+def _recorded_rows(tbl: str):
+    """(row heights, blank room at the foot of the last row) of a table Hangul
+    laid out.
+
+    hp:sz cannot be read for this: of a table running over a page Hangul
+    writes there the part on its first page. A cell cut by a page starts its
+    lines over at the top, so each piece is added up."""
+    head = tbl[:tbl.index("<hp:tr>")]
+    m = re.search(r'<hp:inMargin\b[^>]*\btop="(\d+)" bottom="(\d+)"', head)
+    pad0 = int(m.group(1)) + int(m.group(2)) if m else 0
+    trs = _top_spans(tbl, "<hp:tr>", "</hp:tr>")
+    rows, wide, foot = [0] * len(trs), [], 0
+    for k, (a, b) in enumerate(trs):
+        for x, y in _top_spans(tbl[a:b], "<hp:tc ", "</hp:tc>"):
+            tc = tbl[a:b][x:y]
+            r, _, span, _, h = Hwpx._geom(tc)
+            pad = pad0
+            if 'hasMargin="1"' in tc[:tc.index(">")]:
+                cm = re.findall(r'<hp:cellMargin\b[^>]*\btop="(\d+)" bottom="(\d+)"', tc)[-1]
+                pad = int(cm[0]) + int(cm[1])
+            whole = piece = 0
+            top = None
+            for p, q in _top_spans(tc, "<hp:p ", "</hp:p>"):
+                for v, size, _gap in _lines(tc[p:q]):
+                    if top is not None and v < top - 100:
+                        whole, piece = whole + piece, 0
+                    piece, top = max(piece, v + size), v
+            need = whole + piece + pad
+            if span == 1 and r < len(rows):
+                rows[r] = max(rows[r], h, need)
+            elif span > 1:
+                wide.append((span, r, h))
+            if k == len(trs) - 1:
+                foot = max(foot, need)
+    for span, r, h in sorted(wide):
+        last = min(r + span, len(rows)) - 1
+        rows[last] += max(0, h - sum(rows[r:r + span]))
+    return rows, max(0, rows[-1] - foot) if rows else 0
 
 
 def _append_id(header_part: str, kind: str, pending=()) -> int:
@@ -621,7 +788,127 @@ class Hwpx:
 
     # ------------------------------------------- what a form leaves to fill
 
-    def form_placeholders(self, extra=()):
+    def _memo_spans(self):
+        return [(m.start(), m.end()) for m in
+                re.finditer(r"<hp:fieldBegin\b.*?</hp:fieldBegin>", self.section, re.S)]
+
+    def _tables(self):
+        """(start, end) of every table, nested ones too, outside memos, in
+        the order they open. One pass: a form of 18,000 paragraphs holds
+        thousands of tables, and finding each one's end from its start
+        scanned the section once per table."""
+        memos, out, stack = self._memo_spans(), [], []
+        for m in re.finditer(r"<hp:tbl |</hp:tbl>", self.section):
+            if m.group(0) != "</hp:tbl>":
+                stack.append(len(out))
+                out.append([m.start(), None])
+            elif stack:
+                out[stack.pop()][1] = m.end()
+        return [tuple(x) for x in out if x[1] is not None
+                and not any(a <= x[0] < b for a, b in memos)]
+
+    def _text_index(self):
+        """What _label_needle() counts in: the text nodes alone, joined, with
+        where each starts in the section and in the join, and the rest of the
+        section — the tags — to tell when a needle could be found there too."""
+        import bisect
+        raw, joined, tags, last, at = [], [], [], 0, 0
+        for m in re.finditer(r"(<hp:t(?:\s[^>]*)?>)([^<]*)", self.section):
+            raw.append(m.start(2))
+            joined.append(at)
+            at += len(m.group(2)) + 1
+            tags.append(self.section[last:m.start(2)])
+            last = m.end(2)
+        tags.append(self.section[last:])
+        text = "\x00".join(m.group(1) for m in re.finditer(r"<hp:t(?:\s[^>]*)?>([^<]*)", self.section))
+        tags = "".join(tags)
+        # Kept small: an attribute in Hangul made the whole 14 MB of tags a
+        # wide string, and looking in it once per label cost a minute.
+        return {"raw": raw, "joined": joined, "text": text,
+                "tags_ascii": tags.encode("ascii", "ignore").decode(),
+                "tags_wide": "\x00".join(re.findall(r'[^<>"]*[^\x00-\x7f][^<>"]*', tags)),
+                "memos": self._memo_spans(), "bisect": bisect.bisect_right}
+
+    def _label_needle(self, cell_at, text, ix):
+        """(needle, occurrence) that fill_cell() resolves to the label cell
+        spanning `cell_at`: the label's first line, if one run holds it."""
+        line = next((ln.strip() for ln in text.split("\n") if ln.strip()), "")
+        xn = _esc(line)
+        at = self.section.find(xn, cell_at[0], cell_at[1]) if line else -1
+        if at < 0:
+            return None, None
+        # Could it be in a tag too? An ASCII needle is looked for in the tags
+        # with their wide letters dropped (a false yes only costs time), a
+        # wide one in the runs of the tags that hold wide letters.
+        if '"' in xn or xn in (ix["tags_ascii"] if xn.isascii() else ix["tags_wide"]):
+            # where it can only be counted in the whole section: rare
+            k = self.section.count(xn, 0, at)
+        else:
+            # Counting in the whole section from the top, once per label, took
+            # 35 s on a form of 2,500 labels; the text nodes are a fraction of it.
+            i = ix["bisect"](ix["raw"], at) - 1
+            k = ix["text"].count(xn, 0, ix["joined"][i] + at - ix["raw"][i])
+        k -= sum(self.section.count(xn, a, min(b, at)) for a, b in ix["memos"] if a < at)
+        return line, k
+
+    def cells(self, needle_in_table=None, occurrence=0):
+        """The cells of the table holding `needle_in_table` — of every table
+        when None — as [{"table", "row", "col", "rowspan", "colspan", "text",
+        "blank"}]. `row`/`col` are the cell's own address (its hp:cellAddr),
+        which is what fill_cell(col=) and fill_table_row() take; `table`
+        counts from 1 in document order, nested tables included. `text` is the
+        cell's own, without a table inside it."""
+        return [{k: v for k, v in c.items() if not k.startswith("_")}
+                for c in self._cells(needle_in_table, occurrence)]
+
+    def _cells(self, needle_in_table=None, occurrence=0):
+        every = self._tables()
+        spans = every
+        if needle_in_table is not None:
+            spans = [self._span("<hp:tbl ", "</hp:tbl>", self._find(needle_in_table, occurrence))]
+        number = {sp: n for n, sp in enumerate(every, 1)}
+        out = []
+        for ta, tb in spans:
+            t = self.section[ta:tb]
+            for ra, rb in _top_spans(t, "<hp:tr>", "</hp:tr>"):
+                row = t[ra:rb]
+                for x, y in _top_spans(row, "<hp:tc ", "</hp:tc>"):
+                    tc = row[x:y]
+                    r, c, rs, cs, _ = self._geom(tc)
+                    own = tc
+                    for a, b in reversed(_top_spans(tc, "<hp:tbl ", "</hp:tbl>")):
+                        own = own[:a] + own[b:]
+                    text = _plain(own).strip()
+                    out.append({"table": number[(ta, tb)], "row": r, "col": c,
+                                "rowspan": rs, "colspan": cs, "text": text,
+                                "blank": not text and "<hp:pic " not in tc and "<hp:tbl " not in tc,
+                                "_tr": ta + ra, "_at": (ta + ra + x, ta + ra + y)})
+        return out
+
+    def _blank_cells(self, labels=True):
+        """Blank cells in a row that has text: what a form leaves to fill in
+        a table. The label is the nearest text cell to the left (else to the
+        right) in the same row, with the needle and occurrence that bring
+        fill_cell() to that row."""
+        out, rows = [], {}
+        ix = self._text_index() if labels else None
+        for c in self._cells():
+            rows.setdefault((c["table"], c["_tr"]), []).append(c)
+        for (tn, tr), row in rows.items():
+            texts = [c for c in row if c["text"]]
+            for c in row:
+                if not c["blank"] or not texts:
+                    continue
+                left = [x for x in texts if x["col"] < c["col"]]
+                lab = max(left, key=lambda x: x["col"]) if left else \
+                    min(texts, key=lambda x: x["col"])
+                needle, occ = self._label_needle(lab["_at"], lab["text"], ix) if labels else (None, None)
+                out.append({"kind": "blank_cell", "text": "", "runs": [],
+                            "where": " ".join(lab["text"].split())[:60], "label": needle,
+                            "occurrence": occ, "table": tn, "row": c["row"], "col": c["col"]})
+        return out
+
+    def form_placeholders(self, extra=(), blank_cells=True):
         """What this form still holds for its filler to overwrite.
 
         A list of {"kind", "text", "where", "runs"}: kind is a key of
@@ -633,6 +920,13 @@ class Hwpx:
         paragraph's text. `runs` are the runs the text lies in — one, and
         replace_text() can take it; two or more, and it cannot.
 
+        "blank_cell" is an empty cell in a table row that has text (#38), with
+        `label` and `occurrence` to pass to fill_cell(label, text, col=col,
+        occurrence=occurrence) — `label` None when no single run holds the
+        label's first line — and its `table`, `row` and `col`. Not every one
+        is to be filled: a seal or signature box is a blank cell too.
+        `blank_cells=False` leaves them out.
+
         A finding is for a person to judge: "가칭" may be meant. An empty list
         is not "nothing left" — see NOT_ASSESSED.
         """
@@ -641,7 +935,8 @@ class Hwpx:
             raise HwpxError("the section does not parse as XML")
         return found + [{"kind": "toc_page", "text": s["page"], "runs": [s["page"]],
                          "where": s["title"]}
-                        for s in self.toc_page_slots() if s["page"].strip("0") == "" and s["page"]]
+                        for s in self.toc_page_slots() if s["page"].strip("0") == "" and s["page"]] \
+            + (self._blank_cells() if blank_cells else [])
 
     def _toc_spans(self):
         """(title, page, [(start, end) of each text stretch after the tab]).
@@ -821,9 +1116,48 @@ class Hwpx:
         a, b = self._span("<hp:tbl ", "</hp:tbl>", pos)
         return a, b, _top_spans(self.section[a:b], "<hp:tr>", "</hp:tr>")
 
-    def _set_cell(self, cell, text, color=None, overwrite=False, where="cell"):
+    def _readable_near(self, tbl, row_index, where):
+        """The charPr to write with in a cell whose own is a 1 pt squeezer.
+
+        The one most cells agree on among, in this order: the row's other
+        value cells, the table's blank cells, all its cells. Labels come last
+        — a row's first cell and bold text are them — and a colour this
+        session added is a mark, not the form's look."""
+        size = _charpr_heights(self.header + "".join(self._new_charpr))
+        near, blank, rest = [], [], []
+        for k, (a, b) in enumerate(_top_spans(tbl, "<hp:tr>", "</hp:tr>")):
+            for n, (x, y) in enumerate(_top_spans(tbl[a:b], "<hp:tc ", "</hp:tc>")):
+                tc = tbl[a:b][x:y]
+                m = re.search(r'<hp:run charPrIDRef="(\d+)"', tc)
+                if not m or size.get(m.group(1), 0) < HAIRLINE or m.group(1) in self._marked:
+                    continue
+                cp = m.group(1)
+                empty = not _plain(tc).strip()
+                label = not empty and (n == 0 or "<hh:bold/>" in (self._shape_block("charPr", cp) or ""))
+                if k == row_index and not label:
+                    near.append(cp)
+                if empty:
+                    blank.append(cp)
+                rest.append(cp)
+        for pool in (near, blank, rest):
+            if pool:
+                return max(sorted(set(pool), key=int), key=pool.count)
+        raise HwpxError(f"{where} is written in letters under {HAIRLINE / 100:g} pt and no cell of "
+                        "its table has a readable shape to take instead; pass char_pr=")
+
+    def _known_charpr(self, char_pr):
+        if char_pr is not None and not self._shape_block("charPr", char_pr):
+            raise HwpxError(f"this file has no charPr {char_pr}")
+        return None if char_pr is None else str(char_pr)
+
+    def _set_cell(self, cell, text, color=None, overwrite=False, where="cell",
+                  char_pr=None, near=None, restyle=False):
         """`cell` with its subList rebuilt as one paragraph per line of `text`
-        (rule 4), in the look of its first paragraph."""
+        (rule 4), in the look of its first paragraph — or in `char_pr`.
+
+        `near` is (table, row index): where to take a readable charPr from when
+        the cell's own is one no text was meant to be written in. A cell whose
+        text is in more than one look is refused unless `restyle` (#37)."""
         lines = text.split("\n") if isinstance(text, str) else [str(x) for x in text]
         if not lines:
             raise HwpxError("no text to write")
@@ -837,11 +1171,34 @@ class Hwpx:
             if had or "<hp:pic " in inner or "<hp:tbl " in inner:
                 raise HwpxError(f"{where} is not empty ({(had or 'a picture or table')[:30]!r}); "
                                 "pass overwrite=True to replace it")
+        elif not restyle:
+            # The form's own note under a value line ("※ … 참고", 9 pt, three
+            # runs) took the value line's 11 pt bold when the cell was rebuilt,
+            # and no check saw it: not one letter of the text changed (#37).
+            looks = []
+            for a, b in _top_spans(inner, "<hp:p ", "</hp:p>"):
+                p = _own(inner[a:b])
+                cps = [c for c, t in re.findall(
+                    r'<hp:run charPrIDRef="(\d+)"[^>]*>(.*?)</hp:run>', p, re.S)
+                       if _plain("<hp:t>" + re.sub(r"<(?!/?hp:t\b)[^>]+>", "", t) + "</hp:t>").strip()]
+                if cps:
+                    looks.append((re.search(r'paraPrIDRef="(\d+)"', p).group(1), cps,
+                                  " ".join(_plain(p).split())[:30]))
+            if len({c for _, cps, _ in looks for c in cps}) > 1 or len({pp for pp, _, _ in looks}) > 1:
+                raise HwpxError(
+                    f"{where} holds text in more than one look, and rebuilding it writes every "
+                    "line in the first one's — a form's own note (※ …) would change with it:\n"
+                    + "\n".join(f"  paraPr {pp}, charPr {'/'.join(c)}: {t!r}" for pp, c, t in looks)
+                    + "\nAdd to a line of it with append_run(), or pass restyle=True to rebuild "
+                    "it in one look")
         pr = re.search(r'paraPrIDRef="(\d+)" styleIDRef="(\d+)"', inner)
         cp0 = re.search(r'<hp:run charPrIDRef="(\d+)"', inner)   # an empty run is self-closing
         if not (pr and cp0):
             raise HwpxError(f"{where} has no paragraph to copy its look from")
-        cp = cp0.group(1)
+        cp = self._known_charpr(char_pr) or cp0.group(1)
+        if char_pr is None and any(ln.strip() for ln in lines) and near and \
+                _charpr_heights(self._shape_block("charPr", cp) or "").get(cp, HAIRLINE) < HAIRLINE:
+            cp = self._readable_near(*near, where)
         if color and any(lines):
             cp = self.clone_charpr(cp, color)
         body = "".join(
@@ -864,7 +1221,7 @@ class Hwpx:
             raise HwpxError(f"{what} has no cell at colAddr {bad}; it has {cols}")
         return values
 
-    def _insert_rows(self, pos, r0, n, values, color):
+    def _insert_rows(self, pos, r0, n, values, color, char_pr=None):
         """Copy rows r0…r0+n-1 of the table around `pos` in after themselves."""
         ta, tb, spans = self._table(pos)
         t = self.section[ta:tb]
@@ -898,7 +1255,10 @@ class Hwpx:
             if not row:
                 raise HwpxError(f"row {r0 + k} has no cell of its own to copy")
             fresh.append("<hp:tr>" + "".join(
-                self._set_cell(c, str(vals.get(col, "") if k == 0 else ""), color, overwrite=True)
+                self._set_cell(c, str(vals.get(col, "") if k == 0 else ""), color, overwrite=True,
+                               where=f"row {r0 + k}, column {col}", near=(t, r0 + k),
+                               char_pr=char_pr if k == 0 and vals.get(col) not in (None, "") else None,
+                               restyle=True)
                 for col, c in row) + "</hp:tr>")
         out[end + 1:end + 1] = fresh
         head = re.sub(r'rowCnt="\d+"', f'rowCnt="{len(rows) + n}"', t[:spans[0][0]], count=1)
@@ -906,7 +1266,7 @@ class Hwpx:
                         + self.section[tb:])
         return self
 
-    def add_table_row(self, needle_in_table, values, color=None):
+    def add_table_row(self, needle_in_table, values, color=None, char_pr=None):
         """Append a row to the table holding `needle_in_table`.
 
         The last row is the template. Each cell's subList is rebuilt as one
@@ -914,9 +1274,10 @@ class Hwpx:
         only the first leaves the rest behind, concatenated onto the new value.
         """
         pos = self._find(needle_in_table)
-        return self._insert_rows(pos, len(self._table(pos)[2]) - 1, 1, values, color)
+        return self._insert_rows(pos, len(self._table(pos)[2]) - 1, 1, values, color, char_pr)
 
-    def insert_table_row_after(self, needle_in_row, values, rows=None, color=None, occurrence=0):
+    def insert_table_row_after(self, needle_in_row, values, rows=None, color=None, occurrence=0,
+                               char_pr=None):
         """Insert a copy of a row — with the rows merged to it — right after it.
 
         The template is the row holding `needle_in_row`, not the table's last.
@@ -934,7 +1295,7 @@ class Hwpx:
         if rows is None:
             row = self.section[ta + spans[r0][0]:ta + spans[r0][1]]
             rows = max(self._geom(row[x:y])[2] for x, y in _top_spans(row, "<hp:tc ", "</hp:tc>"))
-        return self._insert_rows(pos, r0, rows, values, color)
+        return self._insert_rows(pos, r0, rows, values, color, char_pr)
 
     # -------------------------------------------------- blocks: delete, insert, replace
     #
@@ -1324,13 +1685,8 @@ class Hwpx:
 
     def _body_height(self):
         """Height of the page's text area in HWPUNIT, from the first secPr."""
-        page = re.search(r"<hp:pagePr\b[^>]*>", self.section)
-        marg = re.search(r"<hp:margin\b[^>]*/>", self.section[page.start():]) if page else None
-        if not marg:
-            return 60000                         # about A4 with ordinary margins
-        m = dict(re.findall(r'\b(top|bottom|header|footer)="(\d+)"', marg.group(0)))
-        h = int(re.search(r'\bheight="(\d+)"', page.group(0)).group(1))
-        return h - sum(int(v) for v in m.values())
+        box = _page_box(self.section)
+        return box[0] - sum(box[1:]) if box else 60000     # about A4 with ordinary margins
 
     def _para_above(self, tbl_at):
         """Span of the paragraph right before the one holding the table that
@@ -1603,22 +1959,34 @@ class Hwpx:
         return [self._geom(row[x:y])[1] for x, y in _top_spans(row, "<hp:tc ", "</hp:tc>")]
 
     def fill_table_row(self, needle_in_table, row_index, values, color=None,
-                       overwrite=False, occurrence=0):
+                       overwrite=False, occurrence=0, char_pr=None, restyle=False):
         """Fill row `row_index` (0 is the first) of the table holding the needle.
 
         For a table whose only text is its header: there is no label beside the
         blanks for fill_cell() to find. `values` is one per cell, or
         {colAddr: text}; "\\n" starts a new paragraph. A cell that has text is
         refused unless `overwrite`, and nothing is written if any is.
+
+        Text takes the charPr the blank cell holds. Where that is a 1 pt
+        squeezer (issue #35) it takes the row's other value cells' instead;
+        `char_pr` names one outright.
+
+        Overwriting a cell whose text is in more than one look — a value line
+        and the form's own "※" note under it — is refused unless `restyle`:
+        the rebuilt cell is in one look, the first line's (#37). append_run()
+        adds to a line and leaves the note as it is.
         """
         pos = self._find(needle_in_table, occurrence)
         vals = self._by_col(values, self._row_cols(pos, row_index), f"row {row_index}")
+        ta, tb, _ = self._table(pos)
+        near = (self.section[ta:tb], row_index)
         return self._edit_row(pos, row_index, lambda col, c: self._set_cell(
-            c, vals[col], color, overwrite, f"row {row_index}, column {col}")
+            c, vals[col], color, overwrite, f"row {row_index}, column {col}", char_pr, near,
+            restyle)
             if vals.get(col) not in (None, "") else c)
 
     def fill_cell(self, label, text, col=1, color=None, occurrence=0,
-                  overwrite=False):
+                  overwrite=False, char_pr=None, restyle=False):
         """Write `text` into column `col` of the row whose label cell holds `label`.
 
         Filling a FORM is not adding a row. The cells already exist and are
@@ -1634,6 +2002,9 @@ class Hwpx:
 
         Refuses a cell that already has text unless `overwrite=True` — a form
         is filled once, and silently replacing an answer is worse than failing.
+
+        `char_pr` and the 1 pt blanks, `restyle` and a cell in more than one
+        look: as in fill_table_row().
         """
         ra, rb = self._span("<hp:tr>", "</hp:tr>", self._find(label, occurrence))
         row = self.section[ra:rb]
@@ -1642,7 +2013,10 @@ class Hwpx:
                 break
         else:
             raise HwpxError(f"the row holding {label!r} has no cell at colAddr={col}")
-        cell = self._set_cell(row[ca:cb], text, color, overwrite, f"cell at colAddr={col}")
+        ta, tb, spans = self._table(ra + 1)
+        index = next(y for y, (a, _) in enumerate(spans) if ta + a == ra)
+        cell = self._set_cell(row[ca:cb], text, color, overwrite, f"cell at colAddr={col}",
+                              char_pr, (self.section[ta:tb], index), restyle)
         self.section = self.section[:ra] + row[:ca] + cell + row[cb:] + self.section[rb:]
         return self
 
@@ -1717,14 +2091,16 @@ class Hwpx:
                         "bullet": head.group(1) if head else "NONE"})
         return out
 
-    def fill_empty_after(self, heading, lines, accept, color=None, occurrence=0):
+    def fill_empty_after(self, heading, lines, accept, color=None, occurrence=0,
+                         char_pr=None):
         """Write `lines` into the empty paragraphs a form left under `heading`.
 
         Writing into them keeps the automatic bullet, the indent and the number
         of lines the form's author chose. `accept` lists the paraPr ids to fill
         — see empty_after() — because spacer paragraphs sit among the body ones
         and would take the first line. Raises, writing nothing, if there are
-        fewer such paragraphs than lines.
+        fewer such paragraphs than lines, or if those lines are under 5 pt
+        (issue #35) and `char_pr` does not say what to write them in.
         """
         lines, accept = list(lines), {str(x) for x in accept}
         found = self.empty_after(heading, occurrence)
@@ -1733,9 +2109,16 @@ class Hwpx:
             raise HwpxError(f"{len(lines)} lines for {len(slots)} empty paragraphs under {heading!r} "
                             f"with paraPr in {sorted(accept)}; there are "
                             f"{[(x['paraPr'], x['bullet']) for x in found]}")
+        char_pr, size = self._known_charpr(char_pr), _charpr_heights(self.header)
+        tiny = sorted({x["charPr"] for x in slots[:len(lines)]
+                       if size.get(x["charPr"], HAIRLINE) < HAIRLINE})
+        if tiny and char_pr is None:
+            raise HwpxError(f"the empty paragraphs under {heading!r} hold charPr {tiny}, under "
+                            f"{HAIRLINE / 100:g} pt; pass char_pr= with one that can be read")
         for x, text in reversed(list(zip(slots, lines))):
             para = self.section[x["start"]:x["end"]]
-            cp = self.clone_charpr(x["charPr"], color) if color else x["charPr"]
+            cp = char_pr or x["charPr"]
+            cp = self.clone_charpr(cp, color) if color else cp
             new = para[:para.index(">") + 1] + _RUN.format(cp=cp, t=_esc(text)) + "</hp:p>"
             self._dropped += para.endswith(_LINESEG_END)
             self.section = self.section[:x["start"]] + new + self.section[x["end"]:]
@@ -2013,11 +2396,16 @@ class Hwpx:
         return out
 
     @staticmethod
-    def verify(path, expect_memos=None):
+    def verify(path, expect_memos=None, against=None):
         """Structural checks. Passing them does NOT mean Hangul will open it.
 
         LibreOffice cannot load .hwpx, so there is no way to render or open the
         result here. Report these as structural checks, never as "it opens".
+
+        `against` is the file this one was made from. Given it, "restyled"
+        lists the paragraphs whose words are the same in both and whose look
+        is not (#37) — a file alone cannot say what it looked like before.
+        Without it "restyled" is None: not looked at, not clean.
         """
         path = Path(path)
         r = {"zip_ok": None, "xml_ok": None, "charpr_count_match": None,
@@ -2060,15 +2448,16 @@ class Hwpx:
                          "two_titles": [m for c in caps for m in c["two_titles"]],
                          "title_above": []}
         r["build_sentinels_left"] = sum(len(re.findall(r'="@@\w+@@"', b)) for b in bodies)
-        found, toc = [], {"lines": 0, "zero": 0, "blank": 0}
+        found, toc, probes = [], {"lines": 0, "zero": 0, "blank": 0}, []
         for b in bodies:
             probe = Hwpx.__new__(Hwpx)
             probe.section = b
+            probes.append(probe)
             # The same accident in its other shape: the old title left in the
             # paragraph above, the new one made a caption (#33).
             r["captions"]["title_above"] += probe._titled_twice()
             try:
-                found += probe.form_placeholders()
+                found += probe.form_placeholders(blank_cells=False)
             except HwpxError:
                 found = None
                 break
@@ -2081,6 +2470,32 @@ class Hwpx:
         r["placeholders_left"] = (None if found is None else
                                   len(found) + r["build_sentinels_left"])
         r["placeholders_not_assessed"] = list(NOT_ASSESSED)
+        # Text in a letter shape too small to read: the form's 1 pt blanks,
+        # written into. The words are all there, so a text extract passes it
+        # too (#35).
+        hair = [_hairline_text(b, header) for b in bodies]
+        r["hairline_text"] = None if None in hair else [h for x in hair for h in x]
+        # Empty cells beside a label: counted apart, as a form may leave some
+        # blank on purpose (#38).
+        try:
+            r["blank_cells"] = sum(len(p._blank_cells(labels=False)) for p in probes)
+        except HwpxError:
+            r["blank_cells"] = None
+        r["restyled"] = None
+        if against is not None:
+            with zipfile.ZipFile(against) as z:
+                old_h = z.read(HEADER).decode("utf-8")
+                old = [z.read(n).decode("utf-8") for n in sorted(z.namelist())
+                       if re.fullmatch(r"Contents/section\d+\.xml", n)]
+            was, now = {}, {}
+            for b in old:
+                for k, v in (_looks(b, old_h) or {}).items():
+                    was.setdefault(k, set()).update(v)
+            for b in bodies:
+                for k, v in (_looks(b, header) or {}).items():
+                    now.setdefault(k, set()).update(v)
+            r["restyled"] = [{"text": k[:60], "new_looks": len(now[k] - was[k])}
+                             for k in now if k in was and now[k] - was[k]]
         blocks = re.findall(r"<hh:charPr\b.*?</hh:charPr>", header, re.S)
         cnt = int(re.search(r'<hh:charProperties itemCnt="(\d+)">', header).group(1))
         ids = [re.match(r'<hh:charPr\b[^>]*?id="(\d+)"', b).group(1) for b in blocks]
